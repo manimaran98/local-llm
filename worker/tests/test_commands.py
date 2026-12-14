@@ -142,3 +142,16 @@ def test_tool_written_junit_reports_count_only_when_fresh(tmp_path, tmp_path_fac
     assert (t["source"], t["passed"], t["failed"]) == ("junit", 1, 1)
     assert t["failures"] == [{"name": "a.B.bad", "message": "boom"}]
     assert r["argv"][0] == sys.executable and r["cwd"] == str(tmp_path)
+
+
+def test_report_written_just_before_the_run_is_not_counted(tmp_path, tmp_path_factory, monkeypatch):
+    """Back-to-back runs: the previous run's report is seconds old. A run that writes no report
+    (e.g. a select matching nothing) must not count it (M7: a 1 s window did)."""
+    prev = tmp_path / "target" / "surefire-reports" / "TEST-Prev.xml"
+    prev.parent.mkdir(parents=True)
+    prev.write_text('<testsuite><testcase name="prev"/></testsuite>')  # mtime: just now
+    monkeypatch.setitem(policy.COMMANDS, "fake maven", {
+        "argv": [sys.executable, "-c", "pass"], "timeout": 30,
+        "junit_globs": ["**/target/surefire-reports/TEST-*.xml"]})
+    r = run_command(tmp_path, "fake maven", [], [], run_dir=tmp_path_factory.mktemp("runs"))
+    assert r["tests"]["source"] == "none"

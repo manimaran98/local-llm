@@ -108,6 +108,21 @@ def submit_task(
 
 @mcp.tool()
 @_expected_errors
+def inspect_project(repository_root: str) -> dict:
+    """Describe a repository before writing a contract (read-only; runs no project code, opens no
+    secrets): detected check commands and where they can run (host, docker), Java build (Maven/Gradle,
+    Java and Spring Boot versions, modules for run_tests module=, test-scoped libraries, test profile
+    names), Laravel (PHP/Laravel versions, Pest or PHPUnit, Sail, the DB phpunit.xml forces), and
+    compose files with their services and images. Best effort: check what matters yourself."""
+    root = Path(repository_root)
+    if not root.is_absolute() or not root.is_dir():
+        raise TaskError("repository_root must be an absolute path to an existing directory")
+    from worker import detect
+    return detect.inspect(root)
+
+
+@mcp.tool()
+@_expected_errors
 def get_task_status(task_id: str) -> dict:
     """State of a task (running/finished/rejected_out_of_scope/cancelled/timeout/error/...) and live progress."""
     return _m().status(task_id)

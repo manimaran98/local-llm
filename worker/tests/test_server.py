@@ -32,7 +32,10 @@ def test_full_flow_over_mcp(tmp_path, repo, monkeypatch):
     async def go():
         async with Client(server.mcp) as c:
             names = {t.name for t in (await c.list_tools()).tools}
-            assert names == {"submit_task", "get_task_status", "get_task_result", "cancel_task", "get_workspace_diff"}
+            assert names == {"submit_task", "get_task_status", "get_task_result", "cancel_task", "get_workspace_diff",
+                             "inspect_project"}
+            info = data(await c.call_tool("inspect_project", {"repository_root": str(repo)}))
+            assert info["java"] is None and "pytest" in info["commands"]["supported"]
             sub = data(await c.call_tool("submit_task", contract(repo)))
             assert sub["status"] == "running"
             for _ in range(200):

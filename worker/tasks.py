@@ -64,6 +64,7 @@ def _view(r: dict) -> dict:
     return {"command": r.get("command", "pytest"), "requirement": r.get("requirement"),
             "exit_code": r["exit_code"], "timed_out": r.get("timed_out"), "duration_s": r.get("duration_s"),
             "tests": r.get("tests", {"source": "none"}), "run_dir": r.get("run_dir"),
+            "select": r.get("select"), "module": r.get("module"),  # set = a filtered run, not the full suite
             "stdout_tail": r.get("stdout_tail", r.get("stdout", ""))[-3000:],
             "stderr_tail": r.get("stderr_tail", r.get("stderr", ""))[-1000:]}
 

@@ -6,6 +6,7 @@ files. On Windows matching is case-insensitive (fnmatch uses normcase).
 
 import fnmatch
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -148,6 +149,41 @@ COMMANDS = {
 }
 
 
+SELECT_RE = re.compile(r"^[A-Za-z0-9_.$#*,]{1,300}$")
+# select: comma-separated test names/patterns, mapped to each runner's own filter flag.
+SELECT = {
+    "pytest": lambda xs: ["-k", " or ".join(xs)],
+    "cargo test": lambda xs: ["--", *xs],
+    "maven test": lambda xs: ["-Dtest=" + ",".join(xs), "-Dsurefire.failIfNoSpecifiedTests=false"],
+    "gradle test": lambda xs: [a for x in xs for a in ("--tests", x.replace("#", "."))],
+    "php artisan test": lambda xs: ["--filter", "|".join(xs)],
+    "pest": lambda xs: ["--filter", "|".join(xs)],
+}
+
+
+def _selection(name: str, root, select, module) -> tuple[dict, list[str]]:
+    """Validated select/module -> ({argv element: replacement}, extra args). Raises PolicyError."""
+    swap, extra = {}, []
+    if module:
+        from worker.detect import modules
+        if name not in ("maven test", "gradle test"):
+            raise PolicyError(f"{name} does not take a module")
+        found = modules(root)
+        if module not in found:
+            raise PolicyError(f"unknown module {module!r}; modules: {found}")
+        if name == "maven test":
+            extra += ["-pl", module, "-am"]
+        else:
+            swap["test"] = f":{module}:test"
+    if select:
+        if name not in SELECT:
+            raise PolicyError(f"{name} does not take select; it does for: {sorted(SELECT)}")
+        if not isinstance(select, str) or not SELECT_RE.match(select):
+            raise PolicyError("select: comma-separated names, only letters, digits and _ . $ # *")
+        extra += SELECT[name]([x for x in select.split(",") if x])
+    return swap, extra
+
+
 def runnable_in_docker(name: str, root) -> bool:
     """A command can run in the docker runner: it has a container argv and any wrapper it calls exists."""
     inner = COMMANDS[name].get("docker")
@@ -160,12 +196,18 @@ def executable_for(name: str, root) -> str | None:
     return prog if Path(prog).is_file() else shutil.which(prog)
 
 
+def _reports(root, spec) -> dict:
+    return {f: f.stat().st_mtime_ns for g in spec.get("junit_globs", []) for f in Path(root).glob(g)}
+
+
 def run_command(root, name: str, paths: list[str], restricted: list[str], env: dict | None = None,
-                run_dir=None, cancel=None, runner: dict | None = None) -> dict:
+                run_dir=None, cancel=None, runner: dict | None = None, select: str | None = None,
+                module: str | None = None) -> dict:
     """Run an allowlisted command and return its evidence. With `run_dir`, full stdout/stderr
     and JUnit reports are kept there (outside the worktree) and test counts are parsed.
     Setting `cancel` (threading.Event) kills the command's process tree within ~0.5 s.
-    `runner` {"runner": "docker", "image", "task", ...} runs it in a container (worker/container.py)."""
+    `runner` {"runner": "docker", "image", "task", ...} runs it in a container (worker/container.py).
+    `select` filters tests by name (SELECT); `module` picks one Maven/Gradle sub-project."""
     if name not in COMMANDS:
         raise PolicyError(f"command not allowed: {name}")
     spec = COMMANDS[name]
@@ -173,7 +215,8 @@ def run_command(root, name: str, paths: list[str], restricted: list[str], env: d
         raise PolicyError(f"{name} does not take paths; run it without arguments")
     ev = {"command": name, "cwd": str(root), "argv": None, "exit_code": None, "timed_out": False, "cancelled": False,
           "duration_s": 0.0, "stdout": "", "stderr": "", "tests": {"source": "none"},
-          "run_dir": str(run_dir) if run_dir else None, "runner": "host"}
+          "run_dir": str(run_dir) if run_dir else None, "runner": "host", "select": select, "module": module}
+    swap, sel = _selection(name, root, select, module)
     docker = (runner or {}).get("runner") in ("docker", "compose")
     if docker and not runnable_in_docker(name, root):
         ev["stderr"] = f"{name} cannot run in the docker runner (no container command, or its wrapper is missing)"
@@ -193,16 +236,18 @@ def run_command(root, name: str, paths: list[str], restricted: list[str], env: d
     if docker:  # paths as the container sees them: the worktree is mounted at /work
         args = [f"{container.WORK}/{q.relative_to(Path(root).resolve()).as_posix()}" for q in real]
         name_in_docker = container.container_name(runner["task"], int.from_bytes(os.urandom(3), "big"))
-        argv = container.argv(runner, root, spec["docker"] + report + args, name_in_docker, runner["task"], run_dir,
+        inner = [swap.get(a, a) for a in spec["docker"]] + report + args + sel
+        argv = container.argv(runner, root, inner, name_in_docker, runner["task"], run_dir,
                               network=runner.get("network", "none"))
         ev.update(runner=runner["runner"], image=runner["image"], container=name_in_docker)
     else:
         args = [str(q) for q in real]
-        argv = [exe] + [a.replace("{root}", str(root)) for a in spec["argv"][1:]] + report + args
+        argv = [exe] + [swap.get(a, a).replace("{root}", str(root)) for a in spec["argv"][1:]] + report + args + sel
     # CI=1 stops jest/vitest watch mode; no bytecode keeps __pycache__ out of the worktree.
     full_env = {**check_env(), "CI": "1", "PYTHONDONTWRITEBYTECODE": "1", **(env or {})}
     timeout = spec["timeout"]
-    started_wall, started = time.time(), time.monotonic()
+    started = time.monotonic()
+    before = _reports(root, spec)
     p = subprocess.Popen(argv, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                          encoding="utf-8", errors="replace", env=full_env,
                          start_new_session=os.name != "nt")
@@ -229,9 +274,9 @@ def run_command(root, name: str, paths: list[str], restricted: list[str], env: d
     if run_dir:
         (run_dir / "stdout.txt").write_text(out, encoding="utf-8")
         (run_dir / "stderr.txt").write_text(err, encoding="utf-8")
-        # Reports in the tree count only if this run wrote them (stale ones from earlier runs don't).
-        found = [f for g in spec.get("junit_globs", []) for f in Path(root).glob(g)
-                 if f.stat().st_mtime >= started_wall - 1]
+        # Reports in the tree count only if this run wrote or rewrote them. Compared with a snapshot,
+        # not a time window: a window counted the previous back-to-back run's report (seen in M7).
+        found = [f for f, m in _reports(root, spec).items() if before.get(f) != m]
         ev["tests"] = evidence.parse(name, out, sorted(run_dir.glob("*.xml")) + found)
     return ev
 

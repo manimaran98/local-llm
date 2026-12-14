@@ -36,7 +36,57 @@ Rules:
   and your summary must quote those results. If no command is available, say the change is
   untested.
 - Do not claim success without test output. Report failures and uncertainty honestly.
-- When done, call finish with a summary and the list of files you changed."""
+- When done, call finish with a summary, the list of files you changed, and in uncovered the
+  requirements or scenarios you did not cover or could not verify (empty if none)."""
+
+SPRING_BLOCK = """Project: Spring Boot {boot}, Java {java}, {build}{modules}. Test libraries: {libs}.
+- JUnit 5, AssertJ, Mockito. Search existing tests (@Test) first and copy their imports and style.
+  Never edit pom.xml / build.gradle and never add dependencies.
+- Plain classes and services: no Spring context; @ExtendWith(MockitoExtension.class) with @Mock and
+  @InjectMocks, or plain constructors.
+- Controllers: @WebMvcTest(XController.class) + MockMvc; mock collaborators with @MockitoBean
+  (org.springframework.test.context.bean.override.mockito.MockitoBean).
+{version_lines}
+- Code that reads the time: pass a fixed java.time.Clock if it takes one; never depend on today.
+- Run one class first: run_tests with select="XTest" (or "XTest#method"), then the full suite without select."""
+
+BOOT4 = """- Spring Boot 4: @MockBean no longer exists. Imports: org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest
+  (and AutoConfigureMockMvc), org.springframework.boot.data.jpa.test.autoconfigure.DataJpaTest."""
+BOOT3 = """- Spring Boot 3: org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest,
+  org.springframework.boot.test.autoconfigure.orm.jpa.DataJpaTest; @MockitoBean needs Boot 3.4+, else @MockBean."""
+
+LARAVEL_BLOCK = """Project: Laravel {laravel}, PHP {php}, tests with {tests}{db}.
+- Follow the existing tests' style ({style}). Feature tests in tests/Feature, unit tests in tests/Unit.
+- Database: RefreshDatabase ({refresh}) and model factories; never rely on existing rows.
+- Never call real services: Http::fake(), Mail::fake(), Queue::fake(), Event::fake(), Storage::fake(),
+  Notification::fake().
+- Never edit .env, phpunit.xml or composer.json, and never add packages.
+- Run one test first: run_tests with paths=[the test file] or select="name", then the full suite."""
+
+
+def framework_hints(root) -> str:
+    """Short prompt blocks for the stacks detected in `root` (only those, to save context)."""
+    from worker import detect
+    try:
+        d = detect.inspect(root)
+    except Exception:  # hints are optional; detection must never stop a task
+        return ""
+    out, j, lv = [], d.get("java"), d.get("laravel")
+    if j and j.get("spring_boot"):
+        major = j["spring_boot"].split(".")[0]
+        out.append(SPRING_BLOCK.format(
+            boot=j["spring_boot"], java=j.get("java_version") or "?", build=j["build"],
+            modules=f", modules {j['modules']} (run_tests module=...)" if j["modules"] else "",
+            libs=", ".join(j["test_libs"]) or "?", version_lines=BOOT4 if major.isdigit() and int(major) >= 4 else BOOT3))
+    if lv:
+        pest = lv.get("tests") == "pest"
+        db = (lv.get("phpunit_db") or {}).get("DB_CONNECTION")
+        out.append(LARAVEL_BLOCK.format(
+            laravel=lv.get("laravel") or "?", php=lv.get("php") or "?", tests="Pest" if pest else "PHPUnit",
+            db=f", test database {db}" if db else "",
+            style="Pest test()/it() with expect()" if pest else "PHPUnit classes extending Tests\\TestCase",
+            refresh="Pest: uses(RefreshDatabase::class)" if pest else "use RefreshDatabase; in the class"))
+    return "\n\n".join(out)
 
 
 def _tool(name, description, props, required):
@@ -57,10 +107,14 @@ TOOLS = [
                              "old must be the file's exact text, without read_file's line-number prefixes.",
           {"path": _S, "old": _S, "new": _S}, ["path", "old", "new"]),
     _tool("run_tests", "Run an allowed check command (tests, type check, lint). "
-                       "paths: optional test files, only for pytest / pest / php artisan test.",
-          {"command": _S, "paths": {"type": "array", "items": _S}}, []),
+                       "paths: optional test files, only for pytest / pest / php artisan test. "
+                       "select: optional test-name filter, comma-separated (letters, digits, _ . $ # *): "
+                       "maven/gradle Class or Class#method, pytest -k, cargo test filter, pest/artisan --filter. "
+                       "module: optional Maven/Gradle sub-project. Finish with a full run (no paths, select, module).",
+          {"command": _S, "paths": {"type": "array", "items": _S}, "select": _S, "module": _S}, []),
     _tool("finish", "End the task with a report.",
-          {"summary": _S, "files_changed": {"type": "array", "items": _S}}, ["summary"]),
+          {"summary": _S, "files_changed": {"type": "array", "items": _S},
+           "uncovered": {"type": "array", "items": _S}}, ["summary"]),
 ]
 
 
@@ -132,13 +186,13 @@ class Workspace:
         atomic_write(p, text.replace(old, new))
         return f"edited {path}"
 
-    def run_tests(self, command=None, paths=None):
+    def run_tests(self, command=None, paths=None, select=None, module=None):
         command = command or (self.permitted[0] if self.permitted else None)
         if command not in self.permitted:
             raise PolicyError(f"command not permitted for this task: {command}; allowed: {self.permitted}")
         run_dir = self.runs_dir / str(len(self.test_runs) + 1) if self.runs_dir else None
         r = run_command(self.root, command, paths or [], self.restricted, env=self.env, run_dir=run_dir,
-                        cancel=self.cancel, runner=self.runner)
+                        cancel=self.cancel, runner=self.runner, select=select or None, module=module or None)
         self.test_runs.append(r)
         t = r["tests"]
         counts = (f"tests: {t['passed']} passed, {t['failed']} failed, {t['errors']} errors, "
@@ -197,7 +251,8 @@ def run_task(task: dict, model: str = DEFAULT_MODEL, root=None, num_ctx=DEFAULT_
             t["function"]["description"] += f" Allowed for this task: {permitted}."
         tools.append(t)
     client = client or ollama.Client(host=OLLAMA_URL, timeout=time_limit)
-    messages = [{"role": "system", "content": SYSTEM_PROMPT},
+    hints = framework_hints(ws.root)
+    messages = [{"role": "system", "content": SYSTEM_PROMPT + (f"\n\n{hints}" if hints else "")},
                 {"role": "user", "content": build_prompt(task)}]
     m = {"steps": 0, "tool_calls": 0, "bad_tool_calls": 0, "policy_rejections": 0,
          "no_tool_turns": 0, "eval_tokens": 0, "eval_seconds": 0.0}

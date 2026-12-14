@@ -116,13 +116,35 @@ repo, keeping only commands that can run on this machine.
 | `cargo check`, `cargo test` | Cargo.toml | cargo (shared `CARGO_TARGET_DIR` per repo under `.worker/cargo-target/`) | ✅ 4/4 |
 | `npm test`, `npm run lint` | package.json scripts | npm (`CI=1`, so no watch mode) | ✅ 4/4 (TypeScript) |
 | `tsc` | tsconfig.json | `npx --no-install tsc --noEmit` | ⚠ not yet |
-| `maven test` / `gradle test` | mvnw.cmd / gradlew.bat in repo | the project's wrapper | ⚠ not yet (needs a real project) |
+| `maven test` / `gradle test` | mvnw.cmd / gradlew.bat in repo | the project's wrapper | ✅ Spring Boot benchmark 10/12 (bench/PHASE5_M3_RESULTS.md) |
 | `php artisan test` / `pest` | artisan / vendor/bin/pest | `WORKER_PHP` | ⚠ not yet; `php` isn't on PATH here |
 
 Gitignored `node_modules` and `vendor` in the repo root are **linked**
 (junctions) into each task worktree so tests run without reinstalling. The
 worker can't read or write through them, but tests can. Monorepos with nested
 `node_modules` aren't linked yet.
+
+**Targeted runs.** The model's `run_tests` takes `select` (comma-separated test
+names: letters, digits, `_ . $ # *`) and, for Maven/Gradle multi-module builds,
+`module` (must be a detected module):
+
+| Command | `select` becomes | `module` becomes |
+|---|---|---|
+| `maven test` | `-Dtest=A,B#m -Dsurefire.failIfNoSpecifiedTests=false` | `-pl <m> -am` |
+| `gradle test` | `--tests A --tests B.m` | `:<m>:test` |
+| `pytest` | `-k "a or b"` | — |
+| `cargo test` | `-- a b` | — |
+| `pest`, `php artisan test` | `--filter "a\|b"` | — |
+
+Filtered runs show `select`/`module` in `test_runs`; verification always runs
+the full suite without them.
+
+**Framework hints.** When the worktree is a Spring Boot or Laravel project, a
+short block (about 10 lines) is added to the model's system prompt. For Spring it
+gives Spring Boot 3 or 4 test imports (`@MockitoBean`, not `@MockBean`, on
+Boot 4) and says never to touch the build file; for Laravel it covers
+Pest/PHPUnit style, `RefreshDatabase` and fakes. Other stacks get nothing,
+which keeps the 32K context free.
 
 A newly created `Cargo.lock` is tolerated by the scope check; a modified,
 tracked one is a violation (dependency change).
@@ -132,8 +154,9 @@ tracked one is a violation (dependency change).
 | Tool | Arguments | Returns |
 |---|---|---|
 | `submit_task` | `task_id`, `objective`, `repository_root` (absolute, repo top level, **clean** tree), `allowed_paths` (fnmatch globs), `acceptance_criteria`; optional `context`, `requirements`, `constraints`, `restricted_paths`, `permitted_commands` (`["pytest"]` default, `[]` none), `continue_task`, `verification` (see below) | `task_id`, `status`, `branch`, `worktree` |
+| `inspect_project` | `repository_root` | read-only description for writing a contract: detected commands (and whether each can run on the host or in docker), Java build (Maven/Gradle, Java and Spring Boot versions, modules, test-scoped libraries, test profile names), Laravel (PHP/Laravel versions, Pest or PHPUnit, Sail, the DB `phpunit.xml` forces), compose files with services and images. Runs no project code; never reads secret files |
 | `get_task_status` | `task_id` | status + live progress |
-| `get_task_result` | `task_id` | `report`, `changes` (created/modified/deleted), `changed_files`, `scope_violations`, `generated_files`, `metrics`, `test_runs`: per run `command`, `exit_code`, `timed_out`, `duration_s`, `tests` (`passed`/`failed`/`errors`/`skipped`/`total`, first 20 `failures`, `source`: junit, summary or none), `run_dir` (full `stdout.txt`/`stderr.txt` + reports in `.worker/tasks/<id>/runs/<n>/`), output tails |
+| `get_task_result` | `task_id` | `report` (the model's `summary`, `files_changed`, `uncovered`: what it says it did not cover or verify), `changes` (created/modified/deleted), `changed_files`, `scope_violations`, `generated_files`, `metrics`, `test_runs`: per run `command`, `exit_code`, `timed_out`, `duration_s`, `tests` (`passed`/`failed`/`errors`/`skipped`/`total`, first 20 `failures`, `source`: junit, summary or none), `run_dir` (full `stdout.txt`/`stderr.txt` + reports in `.worker/tasks/<id>/runs/<n>/`), output tails |
 | `cancel_task` | `task_id` | `cancelling`: stops the model reply (the stream is closed, so Ollama stops generating) or the check command in progress, killing its process tree, within about a second; cancelled verification stays `not_run` |
 | `get_workspace_diff` | `task_id`, `offset`, `max_chars` (≤60k) | `diff` page, `total_chars`, `next_offset` |
 
@@ -297,8 +320,9 @@ conversation), `task.json` (state and evidence).
 
 ## Known limitations
 
-- Cancel isn't instant; a model call already in progress finishes first.
-- Java and PHP commands are untested; Java needs the project's wrapper, PHP needs `WORKER_PHP`.
+- PHP commands are untested (M8); PHP needs `WORKER_PHP`. Java needs the project's wrapper.
+- `inspect_project` reads Gradle files with regexes and compose files by
+  indentation (no YAML library): it is a best effort, so check anything that matters.
 - qwen3.6 fills the 16 GB GPU and runs about 40% on the CPU (~103 tok/s at the 32K default context).
 - The worker sometimes summarises a partial test run as success; its prompt now
   requires the full suite, but always verify.
