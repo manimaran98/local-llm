@@ -19,8 +19,9 @@ import time
 from pathlib import Path
 
 from worker import agent, compose, container, verify
-from worker.policy import (COMMANDS, atomic_write, change_kinds, changed_files, detect_commands, executable_for,
-                           generated_files, runnable_in_docker, scope_violations, untracked_files)
+from worker.policy import (COMMANDS, SETUP, atomic_write, change_kinds, changed_files, detect_commands, executable_for,
+                           generated_files, run_command, runnable_in_docker, scope_violations,
+                           untracked_files)
 
 # Gitignored dependency folders linked (Windows junction) from the main checkout
 # into each worktree so tests can run without reinstalling. DANGER: `git worktree
@@ -218,9 +219,15 @@ class TaskManager:
                             '{"runner": "compose", "image": ..., "services": {...}} '
                             f"with keys from {sorted(container.KEYS)}")
         if runner == "host":
+            if e.get("setup"):
+                raise TaskError("environment.setup needs the docker or compose runner (host tasks link your "
+                                "checkout's vendor/node_modules instead)")
             return False
         if not isinstance(e.get("image"), str) or not e["image"]:
             raise TaskError(f"environment.image is required for the {runner} runner")
+        st = e.get("setup", [])
+        if not (isinstance(st, list) and all(isinstance(x, str) and x in SETUP for x in st)):
+            raise TaskError(f"environment.setup must be a list from {sorted(SETUP)}")
         if "services" in e and runner != "compose":
             raise TaskError('environment.services needs {"runner": "compose"}')
         if not container.available():
@@ -336,6 +343,21 @@ class TaskManager:
                 if held:
                     _unlock(held)
 
+    def _setup(self, t, cancel):
+        """environment.setup steps, offline in the task's container, before the model starts."""
+        runs = []
+        for i, name in enumerate((t.get("runner") or {}).get("setup", []), 1):
+            self._progress[t["task_id"]] = {"phase": f"setup: {name}"}
+            r = run_command(t["worktree"], name, [], t["contract"].get("restricted_paths", []),
+                            run_dir=self._dir(t["task_id"]) / "runs" / f"setup-{i}", cancel=cancel,
+                            runner=t["runner"])
+            runs.append(r)
+            t["setup_runs"] = _compact(runs)
+            if r["exit_code"] != 0:
+                raise RuntimeError(f"setup {name!r} failed (exit {r['exit_code']}; offline: is the lw-cache "
+                                   f"filled? python -m worker.container prepare ...): "
+                                   f"{(r['stderr'] or r['stdout'])[-800:]}")
+
     def _run_task(self, t, cancel):
         tid = t["task_id"]
         try:
@@ -343,6 +365,7 @@ class TaskManager:
                 self._progress[tid] = {"phase": "starting services"}
                 compose.up(t["runner"], t["worktree"], self._compose_file(tid),
                            t["contract"].get("restricted_paths", []))
+            self._setup(t, cancel)
             r = agent.run_task(t["contract"], self.model, t["worktree"], time_limit=self.time_limit,
                                cancel=cancel, client=self.client, env=t.get("env"),
                                runs_dir=self._dir(tid) / "runs", runner=t.get("runner"),
@@ -388,6 +411,8 @@ class TaskManager:
         out = {k: t.get(k) for k in keep}
         out["permitted_commands"] = t["contract"].get("permitted_commands")
         out["test_runs"] = [_view(r) for r in t.get("test_runs", [])]
+        if t.get("setup_runs"):
+            out["setup_runs"] = [_view(r) for r in t["setup_runs"]]
         v = t.get("verification")
         out["verification"] = {**v, "runs": [_view(r) for r in v["runs"]]} if v else None
         return out

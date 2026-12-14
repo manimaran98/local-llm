@@ -245,8 +245,27 @@ the Docker socket.
   absolute paths, no restricted paths).
 - `env` values are passed to the test container. Use test-only credentials;
   never put real secrets in a contract.
-- Service images must already be local (`docker pull` is yours). Setup steps
-  (migrations, seeding) belong in the init mounts or the tests themselves.
+- Service images must already be local (`docker pull` is yours). Database
+  setup belongs in the init mounts or the tests themselves (`RefreshDatabase`).
+
+### Setup steps (docker and compose runners)
+
+`"setup": ["composer install"]` (or `"npm ci"`) installs dependencies into the
+task worktree **offline, from the `lw-cache` volume**, after services start and
+before the model runs. These run in the same locked-down container as the
+checks, with `COMPOSER_HOME`/`npm_config_cache` on the cache volume and
+`COMPOSER_DISABLE_NETWORK=1`. They are not model-callable. A failed step ends the
+task with status `error` before any model call. `get_task_result` shows
+`setup_runs`. Fill the cache once per project, with network, yourself:
+
+```powershell
+.venv\Scripts\python.exe -m worker.container prepare D:\path\to\repo lw-php:8.4 "composer install"
+```
+
+Laravel without PHP on the host works this way: `{"runner": "compose", "image":
+"lw-php:8.4", "setup": ["composer install"], "env": {test-only APP_KEY,
+DB_*}, "services": {"db": postgres}}`. Use bench/laravel/Dockerfile for the image,
+and see bench/PHASE5_M8_RESULTS.md.
 
 ## Permissions and trust
 

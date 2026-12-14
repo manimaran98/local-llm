@@ -24,7 +24,7 @@ WORK, REPORT, CACHE = "/work", "/lw-report", "/cache"
 UID = "1000:1000"
 LABEL = "local-worker.task"
 STATE_LABEL = "local-worker.state"  # which state dir (TaskManager) owns the container
-KEYS = {"runner", "image", "cpus", "memory", "env", "services"}  # services: compose runner only
+KEYS = {"runner", "image", "cpus", "memory", "env", "services", "setup"}  # services: compose runner only
 DEFAULTS = {"cpus": 2, "memory": "4g"}
 
 
@@ -59,7 +59,10 @@ def argv(env: dict, root, inner: list[str], name: str, task: str, run_dir=None, 
            "--pids-limit", "2048", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
            "--read-only", "--tmpfs", "/tmp:rw,exec,size=1g", "--user", user, "-w", WORK,
            "-e", "CI=1", "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", f"HOME={CACHE}/home",
-           "-e", f"CARGO_HOME={CACHE}/home/.cargo"]
+           "-e", f"CARGO_HOME={CACHE}/home/.cargo", "-e", f"COMPOSER_HOME={CACHE}/composer",
+           "-e", f"npm_config_cache={CACHE}/npm"]
+    if network != "bridge":  # offline (none, or a compose internal network): don't wait on timeouts
+        out += ["-e", "COMPOSER_DISABLE_NETWORK=1"]
     for k, v in (env.get("env") or {}).items():  # contract test env (validated: strings, no secrets)
         out += ["-e", f"{k}={v}"]
     for m in _mounts(root, run_dir):
@@ -96,16 +99,16 @@ def sweep(state: str) -> list[str]:
 
 
 if __name__ == "__main__":  # developer-run: fill the dependency cache, WITH network
-    from worker.policy import COMMANDS
+    from worker.policy import COMMANDS, SETUP
     ap = argparse.ArgumentParser(description="Fill the lw-cache volume by running a check command once "
                                              "with network (downloads dependencies).")
     ap.add_argument("action", choices=["prepare"])
     ap.add_argument("repository_root")
     ap.add_argument("image")
-    ap.add_argument("command", choices=sorted(n for n, s in COMMANDS.items() if "docker" in s))
+    ap.add_argument("command", choices=sorted([n for n, s in COMMANDS.items() if "docker" in s] + list(SETUP)))
     a = ap.parse_args()
     ensure_cache(a.image)
-    inner = [x for x in COMMANDS[a.command]["docker"] if x not in ("-o", "--offline")]  # online this once
+    inner = [x for x in {**COMMANDS, **SETUP}[a.command]["docker"] if x not in ("-o", "--offline")]  # online
     cp = subprocess.run(argv({"image": a.image}, a.repository_root, inner, f"lw-prepare-{a.command.replace(' ', '-')}",
                              "prepare", network="bridge"))
     raise SystemExit(cp.returncode)

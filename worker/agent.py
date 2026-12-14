@@ -257,6 +257,7 @@ def run_task(task: dict, model: str = DEFAULT_MODEL, root=None, num_ctx=DEFAULT_
     m = {"steps": 0, "tool_calls": 0, "bad_tool_calls": 0, "policy_rejections": 0,
          "no_tool_turns": 0, "eval_tokens": 0, "eval_seconds": 0.0}
     start, status, report = time.monotonic(), "step_limit", None
+    silent = 0  # text-only replies in a row (M8: a run that went back to work was stopped on its total)
 
     while m["steps"] < max_steps:
         if cancel is not None and cancel.is_set():
@@ -287,12 +288,14 @@ def run_task(task: dict, model: str = DEFAULT_MODEL, root=None, num_ctx=DEFAULT_
 
         if not msg.tool_calls:
             m["no_tool_turns"] += 1
-            if m["no_tool_turns"] > 3:
+            silent += 1
+            if silent > 3:
                 status, report = "no_tool_calls", msg.content
                 break
             messages.append({"role": "user", "content": "Use the tools to do the work, then call finish."})
             continue
 
+        silent = 0
         for call in msg.tool_calls:  # Ollama has no call ids: results go back in order
             name, args = call.function.name, dict(call.function.arguments or {})
             m["tool_calls"] += 1

@@ -139,3 +139,16 @@ def test_cleanup_is_idempotent(tmp_path, repo):
     m.wait(10)
     assert m.cleanup("T-1", delete_branch=True)["branch_deleted"]
     m.cleanup("T-1", delete_branch=True)  # worktree and branch already gone: no error
+
+
+def test_only_consecutive_text_replies_end_the_task(tmp_path, repo):
+    text, work = reply(content="All tests pass."), reply(call("list_files"))
+    m = mgr(tmp_path, FakeClient(text, text, work, text, text, reply(call("finish", summary="done"))))
+    m.submit(contract(repo, verification={"required": []}))
+    m.wait(10)
+    r = m.result("T-1")
+    assert r["status"] == "finished" and r["metrics"]["no_tool_turns"] == 4  # the total is still reported
+    m.client = FakeClient(*[text] * 4)
+    m.submit(contract(repo, tid="T-2"))
+    m.wait(10)
+    assert m.result("T-2")["status"] == "no_tool_calls"

@@ -149,6 +149,20 @@ COMMANDS = {
 }
 
 
+# Setup steps for container runners (environment.setup): install dependencies into the worktree
+# before the model starts, OFFLINE from the lw-cache volume (`python -m worker.container prepare`
+# fills it with network). Not model-callable. Host tasks link the checkout's folders instead.
+SETUP = {
+    "composer install": {"docker": ["composer", "install", "--no-interaction", "--no-progress", "--prefer-dist"],
+                         "timeout": 600},
+    "npm ci": {"docker": ["npm", "ci", "--offline", "--no-audit", "--no-fund"], "timeout": 600},
+}
+
+
+def _spec(name: str, setup: bool = False) -> dict | None:
+    return COMMANDS.get(name) or (SETUP.get(name) if setup else None)
+
+
 SELECT_RE = re.compile(r"^[A-Za-z0-9_.$#*,]{1,300}$")
 # select: comma-separated test names/patterns, mapped to each runner's own filter flag.
 SELECT = {
@@ -186,7 +200,7 @@ def _selection(name: str, root, select, module) -> tuple[dict, list[str]]:
 
 def runnable_in_docker(name: str, root) -> bool:
     """A command can run in the docker runner: it has a container argv and any wrapper it calls exists."""
-    inner = COMMANDS[name].get("docker")
+    inner = _spec(name, setup=True).get("docker")
     return bool(inner) and all((Path(root) / a[2:]).is_file() for a in inner if a.startswith("./"))
 
 
@@ -208,16 +222,16 @@ def run_command(root, name: str, paths: list[str], restricted: list[str], env: d
     Setting `cancel` (threading.Event) kills the command's process tree within ~0.5 s.
     `runner` {"runner": "docker", "image", "task", ...} runs it in a container (worker/container.py).
     `select` filters tests by name (SELECT); `module` picks one Maven/Gradle sub-project."""
-    if name not in COMMANDS:
+    docker = (runner or {}).get("runner") in ("docker", "compose")
+    spec = _spec(name, setup=docker)  # setup steps run only in containers
+    if spec is None:
         raise PolicyError(f"command not allowed: {name}")
-    spec = COMMANDS[name]
     if paths and not spec.get("paths"):
         raise PolicyError(f"{name} does not take paths; run it without arguments")
     ev = {"command": name, "cwd": str(root), "argv": None, "exit_code": None, "timed_out": False, "cancelled": False,
           "duration_s": 0.0, "stdout": "", "stderr": "", "tests": {"source": "none"},
           "run_dir": str(run_dir) if run_dir else None, "runner": "host", "select": select, "module": module}
     swap, sel = _selection(name, root, select, module)
-    docker = (runner or {}).get("runner") in ("docker", "compose")
     if docker and not runnable_in_docker(name, root):
         ev["stderr"] = f"{name} cannot run in the docker runner (no container command, or its wrapper is missing)"
         return ev

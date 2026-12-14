@@ -61,3 +61,10 @@ def test_reference_passes_and_noop_fails(tid, solve):
     root = prepare(task, "selfcheck", 2)
     ok, notes = task["grade"](root, finished(""))
     assert not ok, f"no-op should fail: {notes}"
+
+
+def test_laravel_mutants_and_bug_apply_exactly_once():
+    """Phase 5 M8: every Laravel mutant must hit one spot in the reference code (no docker needed)."""
+    from bench.laravel_bench import BUG, GRADING, SRC
+    for _, rel, old, _new in [m for ms in GRADING.values() if ms for m in ms] + [("bug", *BUG)]:
+        assert SRC[rel].count(old) == 1, (rel, old)
