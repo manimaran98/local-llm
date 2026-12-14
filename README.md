@@ -131,7 +131,7 @@ tracked one is a violation (dependency change).
 
 | Tool | Arguments | Returns |
 |---|---|---|
-| `submit_task` | `task_id`, `objective`, `repository_root` (absolute, repo top level, **clean** tree), `allowed_paths` (fnmatch globs), `acceptance_criteria`; optional `context`, `requirements`, `constraints`, `restricted_paths`, `permitted_commands` (`["pytest"]` default, `[]` none), `continue_task` | `task_id`, `status`, `branch`, `worktree` |
+| `submit_task` | `task_id`, `objective`, `repository_root` (absolute, repo top level, **clean** tree), `allowed_paths` (fnmatch globs), `acceptance_criteria`; optional `context`, `requirements`, `constraints`, `restricted_paths`, `permitted_commands` (`["pytest"]` default, `[]` none), `continue_task`, `verification` (see below) | `task_id`, `status`, `branch`, `worktree` |
 | `get_task_status` | `task_id` | status + live progress |
 | `get_task_result` | `task_id` | `report`, `changes` (created/modified/deleted), `changed_files`, `scope_violations`, `generated_files`, `metrics`, `test_runs`: per run `command`, `exit_code`, `timed_out`, `duration_s`, `tests` (`passed`/`failed`/`errors`/`skipped`/`total`, first 20 `failures`, `source`: junit, summary or none), `run_dir` (full `stdout.txt`/`stderr.txt` + reports in `.worker/tasks/<id>/runs/<n>/`), output tails |
 | `cancel_task` | `task_id` | `cancelling` (takes effect before the next model call) |
@@ -139,6 +139,28 @@ tracked one is a violation (dependency change).
 
 Statuses: `running`, `finished`, `rejected_out_of_scope`, `cancelled`,
 `timeout`, `step_limit`, `no_tool_calls`, `error`, `interrupted`.
+
+## Verification
+
+After the model calls `finish` (and the scope check passes), the worker itself
+re-runs every **required** check as a full suite on the final worktree. Only
+that sets `verification.state` to `verified`; what the model says in `finish`
+is never read. Contract field (all optional):
+
+```json
+"verification": {"required": ["pytest"], "optional": ["npm run lint"], "min_tests": 1}
+```
+
+- Default: every permitted command is required, `min_tests` 1.
+- A required check fails on a non-zero exit, a timeout, a missing tool, or
+  fewer parsed tests than `min_tests`. Optional failures are warnings.
+- Files a verification run changes outside `allowed_paths` fail verification.
+- `{"required": []}` skips it: state `not_run`, never `verified`.
+- `get_workspace_diff` returns `diff_sha256` and `matches_verification`;
+  `false` means the worktree changed after verification (e.g. a
+  `continue_task` on top of it).
+- `verified` means the suite passed, not that the change is right. Review the
+  diff and the evidence.
 
 ## Permissions and trust
 

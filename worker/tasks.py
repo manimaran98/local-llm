@@ -18,7 +18,7 @@ import threading
 import time
 from pathlib import Path
 
-from worker import agent
+from worker import agent, verify
 from worker.policy import (COMMANDS, atomic_write, change_kinds, changed_files, detect_commands, executable_for,
                            generated_files, scope_violations, untracked_files)
 
@@ -51,6 +51,21 @@ def _git(cwd, *args):
     if cp.returncode != 0:
         raise TaskError(f"git {' '.join(args)} failed: {cp.stderr.strip()}")
     return cp.stdout
+
+
+def _compact(runs: list[dict]) -> list[dict]:
+    """Run evidence for task.json: full output lives in runs/<n>/, keep the tails."""
+    return [{**{k: v for k, v in x.items() if k not in ("stdout", "stderr")},
+             "stdout_tail": x["stdout"][-3000:], "stderr_tail": x["stderr"][-1000:]} for x in runs]
+
+
+def _view(r: dict) -> dict:
+    """Run evidence as get_task_result shows it (tasks from before Phase 5 stored full stdout)."""
+    return {"command": r.get("command", "pytest"), "requirement": r.get("requirement"),
+            "exit_code": r["exit_code"], "timed_out": r.get("timed_out"), "duration_s": r.get("duration_s"),
+            "tests": r.get("tests", {"source": "none"}), "run_dir": r.get("run_dir"),
+            "stdout_tail": r.get("stdout_tail", r.get("stdout", ""))[-3000:],
+            "stderr_tail": r.get("stderr_tail", r.get("stderr", ""))[-1000:]}
 
 
 class TaskManager:
@@ -124,6 +139,20 @@ class TaskManager:
                                 f"For PHP set WORKER_PHP to php.exe. Or omit them.")
         else:  # auto-detect, keeping only what can actually run
             c["permitted_commands"] = [n for n in detect_commands(repo) if executable_for(n, repo)]
+        v = c.get("verification")
+        if v is not None:
+            if not isinstance(v, dict) or set(v) - verify.KEYS:
+                raise TaskError(f"verification must be an object with keys from {sorted(verify.KEYS)}")
+            for k in ("required", "optional"):
+                if k in v and not (isinstance(v[k], list) and all(isinstance(x, str) for x in v[k])):
+                    raise TaskError(f"verification.{k} must be a list of strings")
+                extra = set(v.get(k, [])) - set(c["permitted_commands"])
+                if extra:
+                    raise TaskError(f"verification.{k} must be among permitted_commands "
+                                    f"{c['permitted_commands']}: {sorted(extra)}")
+            m = v.get("min_tests", 1)
+            if not isinstance(m, int) or isinstance(m, bool) or m < 0:
+                raise TaskError("verification.min_tests must be an integer >= 0")
         return repo.resolve()
 
     def _link_deps(self, repo: Path, wt: Path) -> list[str]:
@@ -198,12 +227,16 @@ class TaskManager:
             wt, allowed = t["worktree"], c["allowed_paths"]
             violations = scope_violations(wt, allowed, c.get("restricted_paths", []))
             status = "rejected_out_of_scope" if violations else r["status"]
-            # Full output lives in runs/<n>/; task.json keeps the tails.
-            runs = [{**{k: v for k, v in x.items() if k not in ("stdout", "stderr")},
-                     "stdout_tail": x["stdout"][-3000:], "stderr_tail": x["stderr"][-1000:]}
-                    for x in r["test_runs"]]
-            t.update(status=status, report=r["report"], metrics=r["metrics"], test_runs=runs,
-                     scope_violations=violations, changed_files=changed_files(wt, allowed),
+            if status == "finished":  # only the worker's own runs can verify; the model's claims can't
+                self._progress[tid] = {"phase": "verifying"}
+                v = verify.verify(wt, c, self._dir(tid) / "runs", env=t.get("env"))
+                v["runs"] = _compact(v["runs"])
+            else:
+                v = {"state": "not_run", "policy": verify.policy(c), "failed_requirements": [],
+                     "warnings": [f"task ended with status {status}"], "runs": []}
+            v["diff_sha256"] = hashlib.sha256(self._diff_text(t).encode()).hexdigest()
+            t.update(status=status, report=r["report"], metrics=r["metrics"], test_runs=_compact(r["test_runs"]),
+                     verification=v, scope_violations=violations, changed_files=changed_files(wt, allowed),
                      changes=change_kinds(wt, allowed), generated_files=generated_files(wt, allowed))
         except Exception as e:  # never leave a task stuck in "running"
             t.update(status="error", error=f"{type(e).__name__}: {e}")
@@ -214,6 +247,7 @@ class TaskManager:
     def status(self, task_id) -> dict:
         t = self._load(task_id)
         out = {k: t.get(k) for k in ("task_id", "status", "model", "branch", "created", "finished")}
+        out["verification"] = (t.get("verification") or {}).get("state")
         if t["status"] == "running":
             out["progress"] = self._progress.get(task_id, {})
         return out
@@ -226,13 +260,9 @@ class TaskManager:
                 "generated_files", "metrics", "branch", "worktree", "base_commit")
         out = {k: t.get(k) for k in keep}
         out["permitted_commands"] = t["contract"].get("permitted_commands")
-        out["test_runs"] = [{  # tasks from before Phase 5 stored full stdout instead of tails
-            "command": r.get("command", "pytest"), "exit_code": r["exit_code"],
-            "timed_out": r.get("timed_out"), "duration_s": r.get("duration_s"),
-            "tests": r.get("tests", {"source": "none"}), "run_dir": r.get("run_dir"),
-            "stdout_tail": r.get("stdout_tail", r.get("stdout", ""))[-3000:],
-            "stderr_tail": r.get("stderr_tail", r.get("stderr", ""))[-1000:],
-        } for r in t.get("test_runs", [])]
+        out["test_runs"] = [_view(r) for r in t.get("test_runs", [])]
+        v = t.get("verification")
+        out["verification"] = {**v, "runs": [_view(r) for r in v["runs"]]} if v else None
         return out
 
     def cancel(self, task_id) -> dict:
@@ -247,14 +277,21 @@ class TaskManager:
     def diff(self, task_id, offset=0, max_chars=20000) -> dict:
         """Diff of the worktree vs the task's base commit, including untracked files, paged."""
         t = self._load(task_id)
+        text = self._diff_text(t)
+        page = text[offset:offset + max_chars]
+        sha = hashlib.sha256(text.encode()).hexdigest()
+        verified_sha = (t.get("verification") or {}).get("diff_sha256")
+        return {"task_id": task_id, "total_chars": len(text), "offset": offset, "diff": page,
+                "next_offset": offset + len(page) if offset + len(page) < len(text) else None,
+                "diff_sha256": sha,  # False: the worktree changed since verification ran
+                "matches_verification": None if verified_sha is None else sha == verified_sha}
+
+    def _diff_text(self, t) -> str:
         wt = t["worktree"]
         new = untracked_files(wt, t["contract"]["allowed_paths"])  # generated output stays out
         if new:  # ponytail: one argv; switch to --pathspec-from-file if a task creates thousands of files
             _git(wt, "add", "--intent-to-add", "--", *new)  # make untracked files show in the diff
-        text = _git(wt, "diff", t["base_commit"])
-        page = text[offset:offset + max_chars]
-        return {"task_id": task_id, "total_chars": len(text), "offset": offset, "diff": page,
-                "next_offset": offset + len(page) if offset + len(page) < len(text) else None}
+        return _git(wt, "diff", t["base_commit"])
 
     def cleanup(self, task_id, delete_branch=False) -> dict:
         """Remove a task's worktree safely: unlink dependency junctions FIRST (git would

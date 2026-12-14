@@ -34,7 +34,8 @@ mcp = MCPServer(
     instructions=(
         "Delegates bounded implementation tasks to a local Ollama model. Flow: submit_task -> "
         "poll get_task_status until it is no longer 'running' -> get_task_result -> get_workspace_diff. "
-        "Review the evidence yourself; the worker never commits. One task at a time."
+        "verification.state 'verified' means the worker's own full-suite re-run passed, not that the "
+        "change is right: review the diff and evidence yourself. The worker never commits. One task at a time."
     ),
     log_level="WARNING",
 )
@@ -62,6 +63,7 @@ def submit_task(
     restricted_paths: list[str] | None = None,
     permitted_commands: list[str] | None = None,
     continue_task: str | None = None,
+    verification: dict | None = None,
 ) -> dict:
     """Start a bounded implementation task on a new branch `worker/<task_id>` in its own git worktree.
 
@@ -72,6 +74,10 @@ def submit_task(
       "php artisan test", "pest". Omit to auto-detect from the repo; [] for none.
     continue_task: id of an earlier finished task to correct. The new task works in that task's
       worktree on top of its changes, and the diff stays cumulative from the original base.
+    verification: {"required": [...], "optional": [...], "min_tests": 1}, commands from permitted_commands.
+      After the model finishes, the worker itself re-runs every required check (full suite) on the
+      final tree; only that makes verification.state "verified". Default: all permitted commands
+      required, min_tests 1. {"required": []} skips it (state "not_run").
     Never put secrets in any field. Returns immediately; poll get_task_status.
     """
     contract = {"task_id": task_id, "objective": objective, "repository_root": repository_root,
@@ -82,6 +88,8 @@ def submit_task(
         contract["permitted_commands"] = permitted_commands
     if continue_task:
         contract["continue_task"] = continue_task
+    if verification is not None:
+        contract["verification"] = verification
     return _m().submit(contract)
 
 
@@ -95,7 +103,8 @@ def get_task_status(task_id: str) -> dict:
 @mcp.tool()
 @_expected_errors
 def get_task_result(task_id: str) -> dict:
-    """Worker report, changed files, scope violations, metrics and test output tails. Only after the task ended."""
+    """Worker report, changes, scope violations, test evidence and the verification result
+    (state verified/failed/not_run, failed_requirements, warnings, the worker's own runs). Only after the task ended."""
     return _m().result(task_id)
 
 
@@ -109,7 +118,8 @@ def cancel_task(task_id: str) -> dict:
 @mcp.tool()
 @_expected_errors
 def get_workspace_diff(task_id: str, offset: int = 0, max_chars: int = 20000) -> dict:
-    """Git diff of the task worktree vs its base commit (including new files). Page with offset/next_offset."""
+    """Git diff of the task worktree vs its base commit (including new files). Page with offset/next_offset.
+    matches_verification is False if the worktree changed after verification ran."""
     return _m().diff(task_id, offset=offset, max_chars=min(max(max_chars, 1000), 60000))
 
 
