@@ -18,7 +18,7 @@ import threading
 import time
 from pathlib import Path
 
-from worker import agent, container, verify
+from worker import agent, compose, container, verify
 from worker.policy import (COMMANDS, atomic_write, change_kinds, changed_files, detect_commands, executable_for,
                            generated_files, runnable_in_docker, scope_violations, untracked_files)
 
@@ -122,6 +122,8 @@ class TaskManager:
                 continue
             if t.get("status") in FINAL:
                 continue
+            if (t.get("runner") or {}).get("runner") == "compose":  # services, network, volumes
+                compose.down(f.parent / "compose.json")
             t.update(status="interrupted", error="worker stopped while the task was running")
             wt = Path(t.get("worktree", ""))
             if wt.is_dir():  # never resumed automatically: record what was left for Claude to review
@@ -205,22 +207,31 @@ class TaskManager:
 
     @staticmethod
     def _validate_environment(c) -> bool:
-        """Check the optional `environment` (runner) field; True for the docker runner."""
+        """Check the optional `environment` (runner) field; True for the docker and compose runners."""
         e = c.get("environment")
         if e is None:
             return False
-        if not isinstance(e, dict) or set(e) - container.KEYS or e.get("runner", "host") not in ("host", "docker"):
-            raise TaskError('environment must be {"runner": "host"} or {"runner": "docker", "image": ...} '
+        runner = e.get("runner", "host") if isinstance(e, dict) else None
+        if runner not in ("host", "docker", "compose") or set(e) - container.KEYS:
+            raise TaskError('environment must be {"runner": "host"}, {"runner": "docker", "image": ...} or '
+                            '{"runner": "compose", "image": ..., "services": {...}} '
                             f"with keys from {sorted(container.KEYS)}")
-        if e.get("runner", "host") == "host":
+        if runner == "host":
             return False
         if not isinstance(e.get("image"), str) or not e["image"]:
-            raise TaskError("environment.image is required for the docker runner")
+            raise TaskError(f"environment.image is required for the {runner} runner")
+        if "services" in e and runner != "compose":
+            raise TaskError('environment.services needs {"runner": "compose"}')
         if not container.available():
-            raise TaskError("docker runner requested but the docker CLI is not on PATH")
+            raise TaskError(f"{runner} runner requested but the docker CLI is not on PATH")
         if not container.image_present(e["image"]):
             raise TaskError(f"image {e['image']} is not present locally; the worker never downloads. "
                             f"Pull it yourself: docker pull {e['image']}")
+        try:  # services (compose) and env (both): strings only, images present, mounts inside the repo
+            compose.validate({"services": {}, **e} if runner == "docker" else e,
+                             c["repository_root"], c.get("restricted_paths", []), services=runner == "compose")
+        except ValueError as err:
+            raise TaskError(str(err)) from err
         return True
 
     def _state_key(self) -> str:
@@ -228,7 +239,12 @@ class TaskManager:
 
     def _runner(self, contract, tid):
         e = contract.get("environment") or {}
-        return {**e, "task": tid, "state": self._state_key()} if e.get("runner") == "docker" else None
+        if e.get("runner") not in ("docker", "compose"):
+            return None
+        r = {**e, "task": tid, "state": self._state_key()}
+        if e["runner"] == "compose":  # test containers join the services' internal network
+            r["network"] = compose.project(tid)
+        return r
 
     def _link_deps(self, repo: Path, wt: Path) -> list[str]:
         links = []
@@ -305,16 +321,27 @@ class TaskManager:
         th.start()
         return {"task_id": tid, "status": "running", "branch": branch, "worktree": str(wt)}
 
+    def _compose_file(self, tid) -> Path:
+        return self._dir(tid) / "compose.json"
+
     def _run(self, t, cancel, held=None):
         try:
             self._run_task(t, cancel)
         finally:
-            if held:
-                _unlock(held)
+            try:
+                if (t.get("runner") or {}).get("runner") == "compose":
+                    compose.down(self._compose_file(t["task_id"]))
+            finally:
+                if held:
+                    _unlock(held)
 
     def _run_task(self, t, cancel):
         tid = t["task_id"]
         try:
+            if (t.get("runner") or {}).get("runner") == "compose":
+                self._progress[tid] = {"phase": "starting services"}
+                compose.up(t["runner"], t["worktree"], self._compose_file(tid),
+                           t["contract"].get("restricted_paths", []))
             r = agent.run_task(t["contract"], self.model, t["worktree"], time_limit=self.time_limit,
                                cancel=cancel, client=self.client, env=t.get("env"),
                                runs_dir=self._dir(tid) / "runs", runner=t.get("runner"),

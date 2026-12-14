@@ -83,6 +83,12 @@ def submit_task(
       "cpus": 2, "memory": "4g"}: each check runs in a throwaway container on the worktree with no network,
       read-only root, no capabilities, non-root user. The image must already be pulled, and dependencies
       must be in the lw-cache volume (python -m worker.container prepare ...): the worker never downloads.
+      {"runner": "compose", "image": ..., "env": {"DATABASE_URL": "postgresql://app:app@db/app"},
+      "services": {"db": {"image": "postgres:16-alpine", "env": {...}, "ready": ["pg_isready"],
+      "mounts": [{"src": "repo/folder", "dst": "/abs"}]}}}: the same, plus dependency services started
+      before the model and removed (with volumes) after, on an internal network only the task's test
+      containers share (reach them by service name). No ports, no env_file, no builds, local images only;
+      the project's own compose files are never used. Test-only credentials, never real secrets.
     Never put secrets in any field. Returns immediately; poll get_task_status.
     """
     contract = {"task_id": task_id, "objective": objective, "repository_root": repository_root,

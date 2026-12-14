@@ -24,7 +24,7 @@ WORK, REPORT, CACHE = "/work", "/lw-report", "/cache"
 UID = "1000:1000"
 LABEL = "local-worker.task"
 STATE_LABEL = "local-worker.state"  # which state dir (TaskManager) owns the container
-KEYS = {"runner", "image", "cpus", "memory"}
+KEYS = {"runner", "image", "cpus", "memory", "env", "services"}  # services: compose runner only
 DEFAULTS = {"cpus": 2, "memory": "4g"}
 
 
@@ -60,6 +60,8 @@ def argv(env: dict, root, inner: list[str], name: str, task: str, run_dir=None, 
            "--read-only", "--tmpfs", "/tmp:rw,exec,size=1g", "--user", user, "-w", WORK,
            "-e", "CI=1", "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", f"HOME={CACHE}/home",
            "-e", f"CARGO_HOME={CACHE}/home/.cargo"]
+    for k, v in (env.get("env") or {}).items():  # contract test env (validated: strings, no secrets)
+        out += ["-e", f"{k}={v}"]
     for m in _mounts(root, run_dir):
         out += ["--mount", m]
     return out + [cfg["image"]] + inner
@@ -89,7 +91,7 @@ def sweep(state: str) -> list[str]:
     ids = subprocess.run(["docker", "ps", "-aq", "--filter", f"label={STATE_LABEL}={state}"],
                          capture_output=True, text=True).stdout.split()
     if ids:
-        subprocess.run(["docker", "rm", "-f", *ids], capture_output=True)
+        subprocess.run(["docker", "rm", "-f", "-v", *ids], capture_output=True)
     return ids
 
 

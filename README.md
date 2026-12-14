@@ -195,6 +195,36 @@ like `mvnw`/`gradlew` must have LF line endings (Spring Initializr's
 `.gitattributes` does this). Docker Desktop's engine runs as root in its VM, so
 the container boundary, not rootless Docker, is the isolation here.
 
+## Compose runner: services for integration tests (optional, per task)
+
+```json
+"environment": {"runner": "compose", "image": "eclipse-temurin:21-jdk",
+  "env": {"SPRING_DATASOURCE_URL": "jdbc:postgresql://db/app"},
+  "services": {"db": {"image": "postgres:16-alpine",
+                      "env": {"POSTGRES_USER": "app", "POSTGRES_PASSWORD": "app"},
+                      "mounts": [{"src": "db/init", "dst": "/docker-entrypoint-initdb.d"}],
+                      "ready": ["pg_isready", "-U", "app"]}}}
+```
+
+The docker runner plus throwaway dependency services. The worker writes its
+own compose file per task (`.worker/tasks/<id>/compose.json`) from the
+contract; **the project's compose files are never used**, so nothing can
+publish a port, read an `env_file` from your checkout, build, pull, or mount
+the Docker socket.
+
+- Services start (`up --wait`, healthcheck from `ready`) before the model runs,
+  and `down -v` removes containers, network and volumes when the task ends,
+  however it ends; recovery does the same for an interrupted task.
+- One internal network per task (`lw-<id>`), shared only with that task's test
+  containers: they reach services by name; nothing reaches the internet or
+  the host. Service limits: 1 CPU, 1 GB, 512 processes, `no-new-privileges`.
+- Service mounts: read-only folders inside the worktree only (no `..`, no
+  absolute paths, no restricted paths).
+- `env` values are passed to the test container. Use test-only credentials;
+  never put real secrets in a contract.
+- Service images must already be local (`docker pull` is yours). Setup steps
+  (migrations, seeding) belong in the init mounts or the tests themselves.
+
 ## Permissions and trust
 
 - **Reads:** anything inside the task worktree except restricted paths; `search` and

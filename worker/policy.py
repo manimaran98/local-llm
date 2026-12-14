@@ -174,7 +174,7 @@ def run_command(root, name: str, paths: list[str], restricted: list[str], env: d
     ev = {"command": name, "cwd": str(root), "argv": None, "exit_code": None, "timed_out": False, "cancelled": False,
           "duration_s": 0.0, "stdout": "", "stderr": "", "tests": {"source": "none"},
           "run_dir": str(run_dir) if run_dir else None, "runner": "host"}
-    docker = (runner or {}).get("runner") == "docker"
+    docker = (runner or {}).get("runner") in ("docker", "compose")
     if docker and not runnable_in_docker(name, root):
         ev["stderr"] = f"{name} cannot run in the docker runner (no container command, or its wrapper is missing)"
         return ev
@@ -193,8 +193,9 @@ def run_command(root, name: str, paths: list[str], restricted: list[str], env: d
     if docker:  # paths as the container sees them: the worktree is mounted at /work
         args = [f"{container.WORK}/{q.relative_to(Path(root).resolve()).as_posix()}" for q in real]
         name_in_docker = container.container_name(runner["task"], int.from_bytes(os.urandom(3), "big"))
-        argv = container.argv(runner, root, spec["docker"] + report + args, name_in_docker, runner["task"], run_dir)
-        ev.update(runner="docker", image=runner["image"], container=name_in_docker)
+        argv = container.argv(runner, root, spec["docker"] + report + args, name_in_docker, runner["task"], run_dir,
+                              network=runner.get("network", "none"))
+        ev.update(runner=runner["runner"], image=runner["image"], container=name_in_docker)
     else:
         args = [str(q) for q in real]
         argv = [exe] + [a.replace("{root}", str(root)) for a in spec["argv"][1:]] + report + args
