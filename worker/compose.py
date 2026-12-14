@@ -24,7 +24,7 @@ from worker.policy import is_restricted
 
 SERVICE_KEYS = {"image", "env", "mounts", "ready"}
 NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,30}$")
-LIMITS = {"cpus": 1, "mem_limit": "1g", "pids_limit": 512}
+LIMITS = {"cpus": 1, "mem_limit": "1g", "memswap_limit": "1g", "pids_limit": 512}
 WAIT_S = 120
 
 

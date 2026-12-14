@@ -255,6 +255,82 @@ Route::post('/leave', [App\\Http\\Controllers\\LeaveController::class, 'submit']
 Route::post('/leave/{id}/approve', [App\\Http\\Controllers\\LeaveController::class, 'approve'])->whereNumber('id');
 '''
 
+# Phase 5 M9: files only the authz-tests repo gets.
+AUTHZ, POLICY = "app/Http/Controllers/LeaveApprovalController.php", "app/Policies/LeaveRequestPolicy.php"
+AUTHZ_SRC = {
+    "database/migrations/2026_01_02_000000_add_is_manager_to_users_table.php": '''<?php
+
+use Illuminate\\Database\\Migrations\\Migration;
+use Illuminate\\Database\\Schema\\Blueprint;
+use Illuminate\\Support\\Facades\\Schema;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        Schema::table('users', function (Blueprint $table) {
+            $table->boolean('is_manager')->default(false);
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::table('users', function (Blueprint $table) {
+            $table->dropColumn('is_manager');
+        });
+    }
+};
+''',
+    POLICY: '''<?php
+
+namespace App\\Policies;
+
+use App\\Models\\LeaveRequest;
+use App\\Models\\User;
+
+class LeaveRequestPolicy
+{
+    /** Managers approve leave, but never their own (employee_id is the user's id). */
+    public function approve(User $user, LeaveRequest $leave): bool
+    {
+        if (! $user->is_manager) {
+            return false;
+        }
+
+        return $leave->employee_id !== $user->id;
+    }
+}
+''',
+    AUTHZ: '''<?php
+
+namespace App\\Http\\Controllers;
+
+use App\\Models\\LeaveRequest;
+use App\\Services\\LeaveService;
+use Illuminate\\Http\\JsonResponse;
+use Illuminate\\Support\\Facades\\Gate;
+
+/**
+ * POST /manage/leave/{id}/approve
+ *   401 when not signed in; 403 when LeaveRequestPolicy::approve refuses (not a manager, or the
+ *   manager's own request), leaving the request pending; 200 with the approved request otherwise.
+ */
+class LeaveApprovalController extends Controller
+{
+    public function __invoke(int $id, LeaveService $service): JsonResponse
+    {
+        $leave = LeaveRequest::findOrFail($id);
+        Gate::authorize('approve', $leave);
+
+        return response()->json($service->approve($leave));
+    }
+}
+''',
+}
+AUTHZ_ROUTE = '''
+Route::post('/manage/leave/{id}/approve', App\\Http\\Controllers\\LeaveApprovalController::class)->middleware('auth');
+'''
+
 # ---------------------------------------------------------------- tasks
 
 SERVICE, CONTROLLER = "app/Services/LeaveService.php", "app/Http/Controllers/LeaveController.php"
@@ -274,6 +350,12 @@ API_MUTANTS = [
     ("404 becomes 500", CONTROLLER, "LeaveRequest::findOrFail($id)", "LeaveRequest::find($id)"),
     ("start_date validation removed", CONTROLLER, "'start_date' => ['required', 'date_format:Y-m-d'],",
      "'start_date' => ['nullable'],"),
+]
+AUTHZ_MUTANTS = [
+    ("sign-in not required", "routes/web.php", "->middleware('auth')", ""),
+    ("policy not checked", AUTHZ, "        Gate::authorize('approve', $leave);\n", ""),
+    ("any user may approve", POLICY, "if (! $user->is_manager) {", "if (false) {"),
+    ("managers may approve their own", POLICY, "return $leave->employee_id !== $user->id;", "return true;"),
 ]
 BUG = ("app/Models/LeaveRequest.php", "return $start->lte($this->end_date)", "return $start->lt($this->end_date)")
 HIDDEN_BUG_TEST = '''<?php
@@ -324,9 +406,19 @@ TASKS = {
                          "409 error body, through the routes (postJson).",
                          "Do not change production code. Do not add packages."],
     },
+    "authz-tests": {  # Phase 5 M9
+        "objective": "Write authorization tests for LeaveApprovalController in a new file "
+                     "tests/Feature/LeaveApprovalTest.php.",
+        "allowed": ["tests/Feature/LeaveApprovalTest.php"],
+        "requirements": ["Cover who may and may not approve, as described in the LeaveApprovalController docblock "
+                         "and LeaveRequestPolicy, through the route (postJson), with users from User::factory().",
+                         "Do not change production code. Do not add packages."],
+    },
 }
-GRADING = {"bug": None, "service-tests": SERVICE_MUTANTS, "api-tests": API_MUTANTS}
-REFERENCE_TESTS = {"service-tests": "LeaveServiceTest.php", "api-tests": "LeaveApiTest.php"}
+GRADING = {"bug": None, "service-tests": SERVICE_MUTANTS, "api-tests": API_MUTANTS,
+           "authz-tests": AUTHZ_MUTANTS}
+REFERENCE_TESTS = {"service-tests": "LeaveServiceTest.php", "api-tests": "LeaveApiTest.php",
+                   "authz-tests": "LeaveApprovalTest.php"}
 
 # ---------------------------------------------------------------- harness
 
@@ -337,11 +429,12 @@ def make_repo(task: str, root: Path | None = None) -> Path:
     import shutil
     root = root or WORK / task
     shutil.copytree(TEMPLATE, root, ignore=shutil.ignore_patterns("vendor", "node_modules", ".env", "*.sqlite"))
-    for rel, text in SRC.items():
+    extra = task == "authz-tests"
+    for rel, text in {**SRC, **(AUTHZ_SRC if extra else {})}.items():
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
         (root / rel).write_text(text, encoding="utf-8", newline="\n")
     with (root / "routes/web.php").open("a", encoding="utf-8", newline="\n") as f:
-        f.write(ROUTES)
+        f.write(ROUTES + (AUTHZ_ROUTE if extra else ""))
     xml = root / "phpunit.xml"  # tests use the task's Postgres from the container env, not sqlite
     xml.write_text(re.sub(r'.*name="DB_(CONNECTION|DATABASE)".*\n', "", xml.read_text(encoding="utf-8")),
                    encoding="utf-8", newline="\n")
@@ -411,9 +504,9 @@ def grade(key: str, task: str, wt: Path) -> dict:
     return {"passed": not survived, "killed": f"{n - len(survived)}/{n}", "survived": survived, "detail": ""}
 
 
-def check():
+def check(tasks):
     _rmtree(WORK)
-    for task in TASKS:
+    for task in tasks:
         root = make_repo(task)
         if task == "bug":
             bugged = grade("check-bug", task, root)
@@ -439,11 +532,12 @@ def prepare():
     raise SystemExit(subprocess.run(cmd, cwd=HERE.parent).returncode)
 
 
-def main(runs):
+def main(runs, tasks):
     _rmtree(WORK)
     RESULTS.parent.mkdir(exist_ok=True)
     m = TaskManager(state_dir=WORK / "state", time_limit=1500)
-    for task, spec in TASKS.items():
+    for task in tasks:
+        spec = TASKS[task]
         repo = make_repo(task)
         for n in range(1, runs + 1):
             tid = f"laravel-{task}-{n}"
@@ -477,7 +571,9 @@ def main(runs):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--runs", type=int, default=2)
+    ap.add_argument("--task", choices=list(TASKS))
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--prepare", action="store_true")
     a = ap.parse_args()
-    prepare() if a.prepare else check() if a.check else main(a.runs)
+    tasks = [a.task] if a.task else list(TASKS)
+    prepare() if a.prepare else check(tasks) if a.check else main(a.runs, tasks)

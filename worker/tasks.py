@@ -445,13 +445,10 @@ class TaskManager:
             _git(wt, "add", "--intent-to-add", "--", *new)  # make untracked files show in the diff
         return _git(wt, "diff", t["base_commit"])
 
-    def cleanup(self, task_id, delete_branch=False) -> dict:
-        """Remove a task's worktree safely: unlink dependency junctions FIRST (git would
-        follow them and delete the real folders), then `git worktree remove`."""
-        t = self._load(task_id)
-        if self._running and self._running[0] == task_id and self._running[1].is_alive():
-            raise TaskError("task is running; cancel it first")
-        wt, repo = Path(t["worktree"]), Path(t["repository_root"])
+    @staticmethod
+    def _remove_worktree(repo: Path, wt: Path) -> list[str]:
+        """Unlink dependency junctions FIRST (git would follow them and delete the real
+        folders), then `git worktree remove`. Returns the unlinked names."""
         unlinked = []
         for name in LINK_DIRS:  # check every candidate, not only recorded ones
             p = wt / name
@@ -462,6 +459,15 @@ class TaskManager:
             _git(repo, "worktree", "remove", "--force", str(wt))
         else:  # already gone (deleted by hand, or an earlier cleanup): drop git's stale record
             _git(repo, "worktree", "prune")
+        return unlinked
+
+    def cleanup(self, task_id, delete_branch=False) -> dict:
+        """Remove a task's worktree safely (see _remove_worktree)."""
+        t = self._load(task_id)
+        if self._running and self._running[0] == task_id and self._running[1].is_alive():
+            raise TaskError("task is running; cancel it first")
+        repo = Path(t["repository_root"])
+        unlinked = self._remove_worktree(repo, Path(t["worktree"]))
         if delete_branch and subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{t['branch']}"],
                                             cwd=repo, capture_output=True).returncode == 0:
             _git(repo, "branch", "-D", t["branch"])

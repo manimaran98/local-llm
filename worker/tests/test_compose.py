@@ -1,6 +1,8 @@
 """Phase 5 M6: compose runner. Unit tests need no docker; integration tests use the local postgres image."""
 
+import json
 import subprocess
+import time
 
 import pytest
 
@@ -119,7 +121,6 @@ def test_recovery_takes_down_an_interrupted_tasks_services(tmp_path, repo, monke
     _compose_task(tmp_path, repo, monkeypatch, FakeClient(reply(call("finish", summary="done"))))
     t = task_json(tmp_path)
     t["status"] = "running"  # as if the server was killed mid-task
-    import json
     (tmp_path / "state" / "tasks" / "T-1" / "task.json").write_text(json.dumps(t), encoding="utf-8")
     calls = []
     monkeypatch.setattr(compose, "down", lambda f: calls.append(f.name))
@@ -166,3 +167,32 @@ def test_live_unhealthy_service_fails_fast_and_is_removed(tmp_path, monkeypatch)
     with pytest.raises(RuntimeError, match="services did not start"):
         compose.up(e, tmp_path, tmp_path / "compose.json")
     assert _leftovers("itest-bad") == []
+
+
+@needs_pg
+def test_live_restart_removes_what_a_killed_worker_left(tmp_path, repo, monkeypatch):
+    """Real leftovers (services, network, a hanging check container), then a new worker starts."""
+    m = mgr(tmp_path, FakeClient(reply(call("finish", summary="done"))))
+    m.submit(contract(repo, verification={"required": []}))
+    m.wait(10)
+    state, d = m._state_key(), tmp_path / "state/tasks/T-1"
+    runner = env(state=state, network=compose.project("T-1"))
+    f = d / "compose.json"
+    try:
+        compose.up(runner, d / "worktree", f)
+        check = subprocess.Popen(container.argv(runner, d / "worktree", ["sleep", "300"], "lw-T-1-hang", "T-1",
+                                                network=runner["network"]),
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(60):
+            if len(_leftovers(state)) == 3:
+                break
+            time.sleep(0.5)
+        assert len(_leftovers(state)) == 3  # service, hanging check, network
+        t = {**task_json(tmp_path), "status": "running", "runner": runner}
+        (d / "task.json").write_text(json.dumps(t), encoding="utf-8")
+        mgr(tmp_path, FakeClient())  # restart
+        check.wait(30)
+        assert _leftovers(state) == [] and task_json(tmp_path)["status"] == "interrupted"
+    finally:
+        container.kill("lw-T-1-hang")
+        compose.down(f)

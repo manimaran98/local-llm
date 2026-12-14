@@ -19,7 +19,7 @@ def test_argv_is_locked_down(tmp_path):
                        ["cargo", "test"], "lw-T-1", "T-1", tmp_path / "runs")
     s = " ".join(a)
     for flag in ["--rm", "--network none", "--read-only", "--cap-drop ALL", "--security-opt no-new-privileges",
-                 "--user 1000:1000", "--pids-limit 2048", "--cpus 3", "--memory 2g",
+                 "--user 1000:1000", "--pids-limit 2048", "--cpus 3", "--memory 2g", "--memory-swap 2g",
                  "--label local-worker.task=T-1", "--label local-worker.state=s1"]:
         assert flag in s, flag
     mounts = [a[i + 1] for i, x in enumerate(a) if x == "--mount"]
@@ -113,3 +113,11 @@ def test_cargo_test_in_docker_with_counts(tmp_path):
     r = run_command(tmp_path, "cargo test", [], [], run_dir=tmp_path.parent / f"{tmp_path.name}-runs",
                     runner={"runner": "docker", "image": RUST, "task": "itest", "state": "itest"})
     assert r["exit_code"] == 101 and (r["tests"]["passed"], r["tests"]["failed"]) == (1, 1), r["stderr"][-500:]
+
+
+@needs_rust
+def test_memory_limit_is_enforced(tmp_path):
+    a = container.argv({"image": RUST, "memory": "64m"}, tmp_path, ["sh", "-c", "exec tail /dev/zero"],
+                       "lw-itest-mem", "itest")
+    r = subprocess.run(a, capture_output=True, text=True, timeout=120)
+    assert r.returncode == 137, (r.returncode, r.stderr)  # 128 + SIGKILL: the OOM killer

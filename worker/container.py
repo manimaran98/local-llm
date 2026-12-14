@@ -56,6 +56,7 @@ def argv(env: dict, root, inner: list[str], name: str, task: str, run_dir=None, 
     out = ["docker", "run", "--rm", "--name", name, "--label", f"{LABEL}={task}",
            "--label", f"{STATE_LABEL}={env.get('state', '')}",
            "--network", network, "--cpus", str(cfg["cpus"]), "--memory", str(cfg["memory"]),
+           "--memory-swap", str(cfg["memory"]),  # same value = no swap; the default allows twice --memory
            "--pids-limit", "2048", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
            "--read-only", "--tmpfs", "/tmp:rw,exec,size=1g", "--user", user, "-w", WORK,
            "-e", "CI=1", "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", f"HOME={CACHE}/home",

@@ -117,7 +117,8 @@ repo, keeping only commands that can run on this machine.
 | `npm test`, `npm run lint` | package.json scripts | npm (`CI=1`, so no watch mode) | ✅ 4/4 (TypeScript) |
 | `tsc` | tsconfig.json | `npx --no-install tsc --noEmit` | ⚠ not yet |
 | `maven test` / `gradle test` | mvnw.cmd / gradlew.bat in repo | the project's wrapper | ✅ Spring Boot benchmark 10/12 (bench/PHASE5_M3_RESULTS.md) |
-| `php artisan test` / `pest` | artisan / vendor/bin/pest | `WORKER_PHP` | ⚠ not yet; `php` isn't on PATH here |
+| `php artisan test` | artisan | `WORKER_PHP`, or a PHP image with the compose runner | ✅ Laravel benchmark 6/8, compose runner only (bench/PHASE5_REPORT.md) |
+| `pest` | vendor/bin/pest | same | ⚠ not yet |
 
 Gitignored `node_modules` and `vendor` in the repo root are **linked**
 (junctions) into each task worktree so tests run without reinstalling. The
@@ -185,6 +186,31 @@ is never read. Contract field (all optional):
 - `verified` means the suite passed, not that the change is right. Review the
   diff and the evidence.
 
+## Mutation check: do the new tests catch anything?
+
+Passing tests can still test nothing. After a task has ended, break the code on
+purpose and see whether its tests notice:
+
+```powershell
+.venv\Scripts\python.exe -m worker.mutate TASK_ID mutants.json
+```
+
+```json
+[{"label": "max 14 becomes 15", "file": "src/main/java/A.java", "old": "MAX = 14", "new": "MAX = 15"}]
+```
+
+You choose the mutants; `old` must occur exactly once. The check runs in a
+disposable worktree with the task's own runner (setup steps and services
+included), so neither the task's worktree nor your checkout is touched. The tests
+must pass there first. Each mutant ends as `killed` (a test failed), `survived` (a
+gap in the tests), `invalid` (the command failed but no test did, usually a
+compile error) or `timeout`. Only `killed` counts. The result is also saved in
+`.worker/tasks/<id>/mutations.json`. It can't run while a worker task is running,
+and the worker's model can't call it.
+
+In Python, a mutant that breaks an import makes every test fail, so it shows as
+`killed`; check `failed_tests` when a result looks too easy.
+
 ## Docker runner (optional, per task)
 
 `"environment": {"runner": "docker", "image": "eclipse-temurin:21-jdk", "cpus": 2, "memory": "4g"}`
@@ -193,7 +219,7 @@ container on the task worktree instead of on the host:
 
 - `docker run --rm`, `--network none`, read-only root filesystem (1 GB
   writable `/tmp`), `--cap-drop ALL`, `no-new-privileges`, user `1000:1000`,
-  CPU / memory / 2048-process limits, labelled with the task and state dir.
+  CPU / memory (no swap on top) / 2048-process limits, labelled with the task and state dir.
 - Exactly three mounts, checked by a guard: the worktree (`/work`), the run's
   report folder (`/lw-report`), the shared cache volume `lw-cache` (`/cache`,
   `HOME`). Never the Docker socket or your checkout; no dependency junctions.
@@ -339,7 +365,8 @@ conversation), `task.json` (state and evidence).
 
 ## Known limitations
 
-- PHP commands are untested (M8); PHP needs `WORKER_PHP`. Java needs the project's wrapper.
+- Laravel was tested only in containers, not with a host PHP (`WORKER_PHP`); Pest and
+  Java in Docker are untested. Java needs the project's wrapper.
 - `inspect_project` reads Gradle files with regexes and compose files by
   indentation (no YAML library): it is a best effort, so check anything that matters.
 - qwen3.6 fills the 16 GB GPU and runs about 40% on the CPU (~103 tok/s at the 32K default context).

@@ -305,6 +305,16 @@ CONTROLLER_MUTANTS = [
     ("validation removed", CONTROLLER, "submit(@Valid @RequestBody", "submit(@RequestBody"),
 ]
 
+REPO = f"{PKG}/LeaveRequestRepository.java"
+_FIND = "    List<LeaveRequest> findByEmployeeIdAndStatusIn("
+_QUERY = '    @org.springframework.data.jpa.repository.Query("select r from LeaveRequest r where {}")\n' + _FIND
+REPOSITORY_MUTANTS = [
+    ("ignores the employee", REPO, _FIND,
+     _QUERY.format("(r.employeeId = :employeeId or 1 = 1) and r.status in :statuses")),
+    ("ignores the status", REPO, _FIND,
+     _QUERY.format("r.employeeId = :employeeId and (r.status in :statuses or 1 = 1)")),
+]
+
 # Planted bug: a request that starts on the last day of an existing one is not seen as overlapping.
 BUG = (f"{PKG}/LeaveRequest.java", "return !start.isAfter(endDate) && !end.isBefore(startDate);",
        "return start.isBefore(endDate) && !end.isBefore(startDate);")
@@ -362,8 +372,18 @@ TASKS = {
                          "Use only test libraries already on the test classpath (check the build file). "
                          "Do not change production code or the build file."],
     },
+    "repository-tests": {  # Phase 5 M9
+        "objective": "Write Spring Data JPA tests for LeaveRequestRepository in a new file "
+                     f"{TPKG}/LeaveRequestRepositoryTest.java.",
+        "allowed": [f"{TPKG}/LeaveRequestRepositoryTest.java"],
+        "requirements": ["Use a JPA slice test against the in-memory database; save real entities, no mocks.",
+                         "Cover findByEmployeeIdAndStatusIn: which rows it returns and which it must leave out.",
+                         "Use only test libraries already on the test classpath (check the build file). "
+                         "Do not change production code or the build file."],
+    },
 }
-GRADING = {"bug": None, "unit-tests": SERVICE_MUTANTS, "controller-tests": CONTROLLER_MUTANTS}
+GRADING = {"bug": None, "unit-tests": SERVICE_MUTANTS, "controller-tests": CONTROLLER_MUTANTS,
+           "repository-tests": REPOSITORY_MUTANTS}
 
 # ---------------------------------------------------------------- harness
 
@@ -438,16 +458,17 @@ def grade(build: str, task: str, wt: Path) -> dict:
 
 
 # Reference solutions in bench/java_reference/, used only by --check to prove every mutant is detectable.
-REFERENCE_TESTS = {"unit-tests": "LeaveServiceTest.java", "controller-tests": "LeaveControllerTest.java"}
+REFERENCE_TESTS = {"unit-tests": "LeaveServiceTest.java", "controller-tests": "LeaveControllerTest.java",
+                   "repository-tests": "LeaveRequestRepositoryTest.java"}
 
 
-def check(builds):
+def check(builds, tasks):
     """Validate the benchmark without the model: reference code builds, the bug is caught by the
     hidden test, and reference tests (bench/java_reference/) kill every mutant."""
     _rmtree(WORK)
     ref = HERE / "java_reference"
     for build in builds:
-        for task in TASKS:
+        for task in tasks:
             root = make_repo(build, task)
             if task == "bug":
                 bugged = grade(build, task, root)["passed"]
@@ -461,12 +482,13 @@ def check(builds):
             print(f"{build:6} {task}: {grade(build, task, root)}", flush=True)
 
 
-def main(runs, builds):
+def main(runs, builds, tasks):
     _rmtree(WORK)
     RESULTS.parent.mkdir(exist_ok=True)
     m = TaskManager(state_dir=WORK / "state", time_limit=1200)
     for build in builds:
-        for task, spec in TASKS.items():
+        for task in tasks:
+            spec = TASKS[task]
             repo = make_repo(build, task)
             for n in range(1, runs + 1):
                 tid = f"{build}-{task}-{n}"
@@ -500,7 +522,9 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--runs", type=int, default=2)
     ap.add_argument("--only", choices=list(BUILDS))
+    ap.add_argument("--task", choices=list(TASKS))
     ap.add_argument("--check", action="store_true")
     a = ap.parse_args()
     builds = [a.only] if a.only else list(BUILDS)
-    check(builds) if a.check else main(a.runs, builds)
+    tasks = [a.task] if a.task else list(TASKS)
+    check(builds, tasks) if a.check else main(a.runs, builds, tasks)

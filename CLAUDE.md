@@ -29,7 +29,9 @@ guide: README.md. Spec: claude_local_ollama_engineering_workflow.md.
 
 Check commands are auto-detected when `permitted_commands` is omitted: pytest,
 cargo test/check, npm test/lint, tsc, mvnw/gradlew, php artisan test/pest.
-Verified: Python, Rust, TypeScript. Untested: Java, PHP (needs `WORKER_PHP`).
+Verified: Python, Rust, TypeScript, Java (Spring Boot, host runner), Laravel with
+PHPUnit (compose runner). Untested: Java in Docker, Pest, PHP on the host
+(needs `WORKER_PHP`). Details: bench/PHASE5_REPORT.md.
 
 ## Developer preferences
 
