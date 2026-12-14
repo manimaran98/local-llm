@@ -134,7 +134,7 @@ tracked one is a violation (dependency change).
 | `submit_task` | `task_id`, `objective`, `repository_root` (absolute, repo top level, **clean** tree), `allowed_paths` (fnmatch globs), `acceptance_criteria`; optional `context`, `requirements`, `constraints`, `restricted_paths`, `permitted_commands` (`["pytest"]` default, `[]` none), `continue_task`, `verification` (see below) | `task_id`, `status`, `branch`, `worktree` |
 | `get_task_status` | `task_id` | status + live progress |
 | `get_task_result` | `task_id` | `report`, `changes` (created/modified/deleted), `changed_files`, `scope_violations`, `generated_files`, `metrics`, `test_runs`: per run `command`, `exit_code`, `timed_out`, `duration_s`, `tests` (`passed`/`failed`/`errors`/`skipped`/`total`, first 20 `failures`, `source`: junit, summary or none), `run_dir` (full `stdout.txt`/`stderr.txt` + reports in `.worker/tasks/<id>/runs/<n>/`), output tails |
-| `cancel_task` | `task_id` | `cancelling` (takes effect before the next model call) |
+| `cancel_task` | `task_id` | `cancelling`: stops the model reply (the stream is closed, so Ollama stops generating) or the check command in progress, killing its process tree, within about a second; cancelled verification stays `not_run` |
 | `get_workspace_diff` | `task_id`, `offset`, `max_chars` (≤60k) | `diff` page, `total_chars`, `next_offset` |
 
 Statuses: `running`, `finished`, `rejected_out_of_scope`, `cancelled`,
@@ -219,7 +219,8 @@ Leave out `--delete-branch` to keep the `worker/<id>` branch.
 | `local-worker` "Pending approval" | Approve it when starting `claude` in `D:\local-llm` |
 | `working tree is not clean` | Commit or stash in the target repo first |
 | `task ... is still running; one task at a time` | Wait, or `cancel_task` |
-| Status `interrupted` | Claude Code stopped the server mid-task. Resubmit with a new `task_id`; the old worktree remains for inspection |
+| `another worker process is running a task` | Another Claude Code session's worker holds `.worker/runner.lock`; one task at a time across all sessions. Wait for it, or cancel it from that session |
+| Status `interrupted` | Claude Code stopped the server mid-task (detected at the next start, only when no other worker is running). `worktree_changes_at_recovery` lists what it left. Never resumed automatically: review the diff, then resubmit or `continue_task` |
 | Status `no_tool_calls` | The model stopped calling tools (seen once with mimo). Resubmit, or check `transcript.json` |
 | Status `error` with connection text | Ollama isn't running: start it, then `ollama list` |
 | Very slow (< 20 tok/s) | Another model is loaded too: `ollama ps`, then `ollama stop <name>`. Or `WORKER_NUM_CTX` too high |

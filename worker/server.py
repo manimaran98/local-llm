@@ -111,7 +111,7 @@ def get_task_result(task_id: str) -> dict:
 @mcp.tool()
 @_expected_errors
 def cancel_task(task_id: str) -> dict:
-    """Request cancellation. Takes effect before the worker's next model call."""
+    """Request cancellation. Stops the model reply or check command in progress within about a second."""
     return _m().cancel(task_id)
 
 

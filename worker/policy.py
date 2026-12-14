@@ -147,15 +147,16 @@ def executable_for(name: str, root) -> str | None:
 
 
 def run_command(root, name: str, paths: list[str], restricted: list[str], env: dict | None = None,
-                run_dir=None) -> dict:
+                run_dir=None, cancel=None) -> dict:
     """Run an allowlisted command and return its evidence. With `run_dir`, full stdout/stderr
-    and JUnit reports are kept there (outside the worktree) and test counts are parsed."""
+    and JUnit reports are kept there (outside the worktree) and test counts are parsed.
+    Setting `cancel` (threading.Event) kills the command's process tree within ~0.5 s."""
     if name not in COMMANDS:
         raise PolicyError(f"command not allowed: {name}")
     spec = COMMANDS[name]
     if paths and not spec.get("paths"):
         raise PolicyError(f"{name} does not take paths; run it without arguments")
-    ev = {"command": name, "cwd": str(root), "argv": None, "exit_code": None, "timed_out": False,
+    ev = {"command": name, "cwd": str(root), "argv": None, "exit_code": None, "timed_out": False, "cancelled": False,
           "duration_s": 0.0, "stdout": "", "stderr": "", "tests": {"source": "none"},
           "run_dir": str(run_dir) if run_dir else None}
     exe = executable_for(name, root)
@@ -176,14 +177,23 @@ def run_command(root, name: str, paths: list[str], restricted: list[str], env: d
     p = subprocess.Popen(argv, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                          encoding="utf-8", errors="replace", env=full_env,
                          start_new_session=os.name != "nt")
-    try:
-        out, err = p.communicate(timeout=timeout)
-        ev.update(exit_code=p.returncode)
-    except subprocess.TimeoutExpired:
-        kill_tree(p)
-        out, _ = p.communicate()
-        err = f"timed out after {timeout}s"
-        ev.update(timed_out=True)
+    while True:  # retrying communicate() after TimeoutExpired loses no output
+        try:
+            out, err = p.communicate(timeout=0.5)
+            ev.update(exit_code=p.returncode)
+            break
+        except subprocess.TimeoutExpired:
+            if cancel is not None and cancel.is_set():
+                ev.update(cancelled=True)
+                err = "cancelled"
+            elif time.monotonic() - started > timeout:
+                ev.update(timed_out=True)
+                err = f"timed out after {timeout}s"
+            else:
+                continue
+            kill_tree(p)
+            out, _ = p.communicate()
+            break
     ev.update(argv=argv, stdout=out, stderr=err, duration_s=round(time.monotonic() - started, 2))
     if run_dir:
         (run_dir / "stdout.txt").write_text(out, encoding="utf-8")

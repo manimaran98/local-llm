@@ -26,7 +26,8 @@ class FakeClient:
     def chat(self, **kw):
         self.calls += 1
         item = self.script.pop(0)
-        return item() if callable(item) else item
+        r = item() if callable(item) else item
+        return iter([r]) if kw.get("stream") else r  # the agent streams: one chunk per scripted reply
 
 
 def git(cwd, *a):

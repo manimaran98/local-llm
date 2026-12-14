@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 import ollama
+from ollama import Message
 
 from worker.policy import PolicyError, atomic_write, is_restricted, resolve_path, run_command
 
@@ -64,7 +65,9 @@ TOOLS = [
 
 
 class Workspace:
-    def __init__(self, root, allowed, restricted, permitted_commands=("pytest",), env=None, runs_dir=None):
+    def __init__(self, root, allowed, restricted, permitted_commands=("pytest",), env=None, runs_dir=None,
+                 cancel=None):
+        self.cancel = cancel  # threading.Event: stops a check command in progress
         self.root = Path(root).resolve()
         self.allowed, self.restricted = allowed, restricted
         self.permitted = list(permitted_commands)
@@ -133,12 +136,36 @@ class Workspace:
         if command not in self.permitted:
             raise PolicyError(f"command not permitted for this task: {command}; allowed: {self.permitted}")
         run_dir = self.runs_dir / str(len(self.test_runs) + 1) if self.runs_dir else None
-        r = run_command(self.root, command, paths or [], self.restricted, env=self.env, run_dir=run_dir)
+        r = run_command(self.root, command, paths or [], self.restricted, env=self.env, run_dir=run_dir,
+                        cancel=self.cancel)
         self.test_runs.append(r)
         t = r["tests"]
         counts = (f"tests: {t['passed']} passed, {t['failed']} failed, {t['errors']} errors, "
                   f"{t['skipped']} skipped\n" if t["source"] != "none" else "")
         return f"{command}: exit_code={r['exit_code']}\n{counts}{r['stdout'][-4000:]}\n{r['stderr'][-1500:]}"
+
+
+STEPS_LEFT_NOTE = 2  # warn the model this many steps before max_steps (M3: one run went green on its last step)
+
+
+def _chat(client, cancel, **kw):
+    """One streamed model call. Returns (message, eval_count, eval_ns), or None if `cancel` was set
+    mid-reply; closing the stream also makes Ollama stop generating."""
+    stream = client.chat(stream=True, **kw)
+    content, thinking, calls, last = [], [], [], None
+    try:
+        for chunk in stream:
+            if cancel is not None and cancel.is_set():
+                return None
+            last = chunk
+            content.append(chunk.message.content or "")
+            thinking.append(chunk.message.thinking or "")
+            calls += chunk.message.tool_calls or []
+    finally:
+        getattr(stream, "close", lambda: None)()
+    msg = Message(role="assistant", content="".join(content), thinking="".join(thinking) or None,
+                  tool_calls=calls or None)
+    return msg, (last.eval_count or 0) if last else 0, (last.eval_duration or 0) if last else 0
 
 
 def build_prompt(task: dict) -> str:
@@ -152,12 +179,12 @@ def build_prompt(task: dict) -> str:
 def run_task(task: dict, model: str = DEFAULT_MODEL, root=None, num_ctx=DEFAULT_NUM_CTX,
              time_limit=600, max_steps=40, cancel=None, client=None, progress=None, env=None,
              runs_dir=None) -> dict:
-    """Run one task. `cancel` is a threading.Event checked between model calls;
+    """Run one task. `cancel` is a threading.Event that stops a model reply or check command in progress;
     `client` overrides the Ollama client (tests); `progress` gets the metrics dict
     after every step; `env` is extra environment for check commands; `runs_dir` keeps
     each check run's full output and reports."""
     permitted = task.get("permitted_commands", ["pytest"])
-    ws = Workspace(root, task["allowed_paths"], task.get("restricted_paths", []), permitted, env, runs_dir)
+    ws = Workspace(root, task["allowed_paths"], task.get("restricted_paths", []), permitted, env, runs_dir, cancel)
     tools = []
     for t in TOOLS:
         if t["function"]["name"] == "run_tests":
@@ -181,18 +208,24 @@ def run_task(task: dict, model: str = DEFAULT_MODEL, root=None, num_ctx=DEFAULT_
         if time.monotonic() - start > time_limit:
             status = "timeout"
             break
+        if max_steps - m["steps"] == STEPS_LEFT_NOTE:
+            messages.append({"role": "user", "content": f"Only {STEPS_LEFT_NOTE} steps left. Call finish now with "
+                             "an honest summary: what you changed, what your last test run showed, what is left."})
         m["steps"] += 1
         if progress:
             progress(m)
         try:
-            resp = client.chat(model=model, messages=messages, tools=tools, stream=False,
-                               options={"num_ctx": num_ctx}, keep_alive="10m")
+            r = _chat(client, cancel, model=model, messages=messages, tools=tools,
+                      options={"num_ctx": num_ctx}, keep_alive="10m")
         except Exception as e:  # httpx timeout, model error
             status, report = "error", f"{type(e).__name__}: {e}"
             break
-        m["eval_tokens"] += resp.eval_count or 0
-        m["eval_seconds"] += (resp.eval_duration or 0) / 1e9
-        msg = resp.message
+        if r is None:
+            status = "cancelled"
+            break
+        msg, count, ns = r
+        m["eval_tokens"] += count
+        m["eval_seconds"] += ns / 1e9
         messages.append(msg)
 
         if not msg.tool_calls:

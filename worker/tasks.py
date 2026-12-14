@@ -68,6 +68,32 @@ def _view(r: dict) -> dict:
             "stderr_tail": r.get("stderr_tail", r.get("stderr", ""))[-1000:]}
 
 
+def _try_lock(path: Path):
+    """Non-blocking exclusive lock on `path`: the open file while held, or None if another
+    process (or another TaskManager) holds it. The OS drops it if the holder dies."""
+    f = open(path, "a+")
+    try:
+        if os.name == "nt":
+            import msvcrt
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return f
+    except OSError:
+        f.close()
+        return None
+
+
+def _unlock(f) -> None:
+    if os.name == "nt":
+        import msvcrt
+        f.seek(0)
+        msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+    f.close()
+
+
 class TaskManager:
     def __init__(self, state_dir=STATE_DIR, model=None, client=None, time_limit=600):
         self.state_dir = Path(state_dir)
@@ -77,14 +103,32 @@ class TaskManager:
         self._lock = threading.Lock()
         self._running = None  # (task_id, thread, cancel_event)
         self._progress = {}
-        for f in self.tasks_dir.glob("*/task.json"):  # recover from a killed server
+        # One task at a time across ALL server processes (one per Claude Code session) sharing
+        # this state dir. Held for the whole run, released in _run.
+        self._lock_path = self.state_dir / "runner.lock"
+        held = _try_lock(self._lock_path)
+        if held:  # nobody is running a task, so a "running" one was left by a killed server
+            try:
+                self._recover()
+            finally:
+                _unlock(held)
+
+    def _recover(self):
+        for f in self.tasks_dir.glob("*/task.json"):
             try:
                 t = json.loads(f.read_text(encoding="utf-8"))
             except (OSError, ValueError):  # one bad file must not stop the server; _load reports it
                 continue
-            if t.get("status") not in FINAL:
-                t.update(status="interrupted", error="worker stopped while the task was running")
-                atomic_write(f, json.dumps(t, indent=1, default=str))
+            if t.get("status") in FINAL:
+                continue
+            t.update(status="interrupted", error="worker stopped while the task was running")
+            wt = Path(t.get("worktree", ""))
+            if wt.is_dir():  # never resumed automatically: record what was left for Claude to review
+                try:
+                    t["worktree_changes_at_recovery"] = changed_files(wt)
+                except (subprocess.CalledProcessError, OSError):
+                    t["worktree_changes_at_recovery"] = None
+            atomic_write(f, json.dumps(t, indent=1, default=str))
 
     # ---------- persistence ----------
 
@@ -178,43 +222,62 @@ class TaskManager:
         with self._lock:
             if self._running and self._running[1].is_alive():
                 raise TaskError(f"task {self._running[0]} is still running; one task at a time")
-            repo = self._validate(contract)
-            tid = contract["task_id"]
-            parent_id = contract.get("continue_task")
-            if parent_id:
-                parent = self._load(parent_id)
-                if Path(parent["repository_root"]) != repo:
-                    raise TaskError("continue_task belongs to a different repository_root")
-                if not Path(parent.get("worktree", "")).is_dir():
-                    raise TaskError(f"worktree of {parent_id} no longer exists")
-                prev = parent["contract"]["allowed_paths"]
-                contract["allowed_paths"] = prev + [p for p in contract["allowed_paths"] if p not in prev]
-            d = self._dir(tid)
-            d.mkdir(parents=True)
-            base_branch = _git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip()
-            if parent_id:
-                branch, wt, base = parent["branch"], Path(parent["worktree"]), parent["base_commit"]
-                links = parent.get("links", [])
-                note = f"continuing {parent_id} in {wt} (branch {branch})"
-            else:
-                branch, wt = f"worker/{tid}", d / "worktree"
-                base = _git(repo, "rev-parse", "HEAD").strip()
-                _git(repo, "worktree", "add", "-b", branch, str(wt), base)
-                links = self._link_deps(repo, wt)
-                note = f"created branch {branch} at {base[:10]} (from {base_branch}); worktree {wt}; links {links}"
-            t = {"task_id": tid, "status": "running", "model": self.model, "contract": contract,
-                 "repository_root": str(repo), "base_branch": base_branch, "base_commit": base,
-                 "continue_task": parent_id, "branch": branch, "worktree": str(wt), "links": links,
-                 "env": self._env(repo), "created": time.strftime("%Y-%m-%dT%H:%M:%S")}
-            self._save(t)
-            self._log(tid, note)
-            cancel = threading.Event()
-            th = threading.Thread(target=self._run, args=(t, cancel), daemon=True)
-            self._running = (tid, th, cancel)
-            th.start()
-            return {"task_id": tid, "status": "running", "branch": branch, "worktree": str(wt)}
+            held = _try_lock(self._lock_path)
+            if not held:
+                raise TaskError("another worker process is running a task (another Claude Code session?); "
+                                "one task at a time")
+            try:
+                return self._start(contract, held)
+            except BaseException:
+                _unlock(held)
+                raise
 
-    def _run(self, t, cancel):
+    def _start(self, contract: dict, held) -> dict:
+        """submit's body; runs under self._lock and the runner lock (`held`), which _run releases."""
+        repo = self._validate(contract)
+        tid = contract["task_id"]
+        parent_id = contract.get("continue_task")
+        if parent_id:
+            parent = self._load(parent_id)
+            if Path(parent["repository_root"]) != repo:
+                raise TaskError("continue_task belongs to a different repository_root")
+            if not Path(parent.get("worktree", "")).is_dir():
+                raise TaskError(f"worktree of {parent_id} no longer exists")
+            prev = parent["contract"]["allowed_paths"]
+            contract["allowed_paths"] = prev + [p for p in contract["allowed_paths"] if p not in prev]
+        d = self._dir(tid)
+        d.mkdir(parents=True)
+        base_branch = _git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip()
+        if parent_id:
+            branch, wt, base = parent["branch"], Path(parent["worktree"]), parent["base_commit"]
+            links = parent.get("links", [])
+            note = f"continuing {parent_id} in {wt} (branch {branch})"
+        else:
+            branch, wt = f"worker/{tid}", d / "worktree"
+            base = _git(repo, "rev-parse", "HEAD").strip()
+            _git(repo, "worktree", "add", "-b", branch, str(wt), base)
+            links = self._link_deps(repo, wt)
+            note = f"created branch {branch} at {base[:10]} (from {base_branch}); worktree {wt}; links {links}"
+        t = {"task_id": tid, "status": "running", "model": self.model, "contract": contract,
+             "repository_root": str(repo), "base_branch": base_branch, "base_commit": base,
+             "continue_task": parent_id, "branch": branch, "worktree": str(wt), "links": links,
+             "env": self._env(repo), "created": time.strftime("%Y-%m-%dT%H:%M:%S")}
+        self._save(t)
+        self._log(tid, note)
+        cancel = threading.Event()
+        th = threading.Thread(target=self._run, args=(t, cancel, held), daemon=True)
+        self._running = (tid, th, cancel)
+        th.start()
+        return {"task_id": tid, "status": "running", "branch": branch, "worktree": str(wt)}
+
+    def _run(self, t, cancel, held=None):
+        try:
+            self._run_task(t, cancel)
+        finally:
+            if held:
+                _unlock(held)
+
+    def _run_task(self, t, cancel):
         tid = t["task_id"]
         try:
             r = agent.run_task(t["contract"], self.model, t["worktree"], time_limit=self.time_limit,
@@ -229,7 +292,7 @@ class TaskManager:
             status = "rejected_out_of_scope" if violations else r["status"]
             if status == "finished":  # only the worker's own runs can verify; the model's claims can't
                 self._progress[tid] = {"phase": "verifying"}
-                v = verify.verify(wt, c, self._dir(tid) / "runs", env=t.get("env"))
+                v = verify.verify(wt, c, self._dir(tid) / "runs", env=t.get("env"), cancel=cancel)
                 v["runs"] = _compact(v["runs"])
             else:
                 v = {"state": "not_run", "policy": verify.policy(c), "failed_requirements": [],
@@ -271,7 +334,7 @@ class TaskManager:
             self._running[2].set()
             self._log(task_id, "cancel requested")
             return {"task_id": task_id, "status": "cancelling",
-                    "note": "stops before the next model call; a call in progress finishes first"}
+                    "note": "stops the model reply or check command in progress within about a second"}
         return {"task_id": task_id, "status": self._load(task_id)["status"], "note": "not running"}
 
     def diff(self, task_id, offset=0, max_chars=20000) -> dict:
@@ -308,7 +371,10 @@ class TaskManager:
                 unlinked.append(name)
         if wt.is_dir():
             _git(repo, "worktree", "remove", "--force", str(wt))
-        if delete_branch:
+        else:  # already gone (deleted by hand, or an earlier cleanup): drop git's stale record
+            _git(repo, "worktree", "prune")
+        if delete_branch and subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{t['branch']}"],
+                                            cwd=repo, capture_output=True).returncode == 0:
             _git(repo, "branch", "-D", t["branch"])
         self._log(task_id, f"cleanup: unlinked {unlinked}, worktree removed, branch deleted={delete_branch}")
         return {"task_id": task_id, "unlinked": unlinked, "worktree_removed": True, "branch_deleted": delete_branch}
