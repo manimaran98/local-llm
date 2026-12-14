@@ -19,7 +19,8 @@ import time
 from pathlib import Path
 
 from worker import agent
-from worker.policy import COMMANDS, changed_files, detect_commands, executable_for, scope_violations
+from worker.policy import (COMMANDS, atomic_write, changed_files, detect_commands, executable_for,
+                           generated_files, scope_violations, untracked_files)
 
 # Gitignored dependency folders linked (Windows junction) from the main checkout
 # into each worktree so tests can run without reinstalling. DANGER: `git worktree
@@ -62,10 +63,13 @@ class TaskManager:
         self._running = None  # (task_id, thread, cancel_event)
         self._progress = {}
         for f in self.tasks_dir.glob("*/task.json"):  # recover from a killed server
-            t = json.loads(f.read_text(encoding="utf-8"))
-            if t["status"] not in FINAL:
+            try:
+                t = json.loads(f.read_text(encoding="utf-8"))
+            except (OSError, ValueError):  # one bad file must not stop the server; _load reports it
+                continue
+            if t.get("status") not in FINAL:
                 t.update(status="interrupted", error="worker stopped while the task was running")
-                f.write_text(json.dumps(t, indent=1), encoding="utf-8")
+                atomic_write(f, json.dumps(t, indent=1, default=str))
 
     # ---------- persistence ----------
 
@@ -78,10 +82,13 @@ class TaskManager:
         f = self._dir(task_id) / "task.json"
         if not f.exists():
             raise TaskError(f"unknown task: {task_id}")
-        return json.loads(f.read_text(encoding="utf-8"))
+        try:
+            return json.loads(f.read_text(encoding="utf-8"))
+        except ValueError as e:
+            raise TaskError(f"task state is corrupt ({f}): {e}") from e
 
     def _save(self, t):
-        (self._dir(t["task_id"]) / "task.json").write_text(json.dumps(t, indent=1, default=str), encoding="utf-8")
+        atomic_write(self._dir(t["task_id"]) / "task.json", json.dumps(t, indent=1, default=str))
 
     def _log(self, task_id, msg):
         with (self._dir(task_id) / "log.txt").open("a", encoding="utf-8") as f:
@@ -187,10 +194,12 @@ class TaskManager:
             (self._dir(tid) / "transcript.json").write_text(
                 json.dumps(r.pop("transcript"), indent=1, default=str), encoding="utf-8")
             c = t["contract"]
-            violations = scope_violations(t["worktree"], c["allowed_paths"], c.get("restricted_paths", []))
+            wt, allowed = t["worktree"], c["allowed_paths"]
+            violations = scope_violations(wt, allowed, c.get("restricted_paths", []))
             status = "rejected_out_of_scope" if violations else r["status"]
             t.update(status=status, report=r["report"], metrics=r["metrics"], test_runs=r["test_runs"],
-                     scope_violations=violations, changed_files=changed_files(t["worktree"]))
+                     scope_violations=violations, changed_files=changed_files(wt, allowed),
+                     generated_files=generated_files(wt, allowed))
         except Exception as e:  # never leave a task stuck in "running"
             t.update(status="error", error=f"{type(e).__name__}: {e}")
         t["finished"] = time.strftime("%Y-%m-%dT%H:%M:%S")
@@ -209,7 +218,7 @@ class TaskManager:
         if t["status"] == "running":
             raise TaskError("task is still running; poll get_task_status")
         keep = ("task_id", "status", "error", "report", "changed_files", "scope_violations",
-                "metrics", "branch", "worktree", "base_commit")
+                "generated_files", "metrics", "branch", "worktree", "base_commit")
         out = {k: t.get(k) for k in keep}
         out["permitted_commands"] = t["contract"].get("permitted_commands")
         out["test_runs"] = [{"command": r.get("command", "pytest"), "exit_code": r["exit_code"],
@@ -230,7 +239,9 @@ class TaskManager:
         """Diff of the worktree vs the task's base commit, including untracked files, paged."""
         t = self._load(task_id)
         wt = t["worktree"]
-        _git(wt, "add", "-A", "--intent-to-add")  # make untracked files show in the diff
+        new = untracked_files(wt, t["contract"]["allowed_paths"])  # generated output stays out
+        if new:  # ponytail: one argv; switch to --pathspec-from-file if a task creates thousands of files
+            _git(wt, "add", "--intent-to-add", "--", *new)  # make untracked files show in the diff
         text = _git(wt, "diff", t["base_commit"])
         page = text[offset:offset + max_chars]
         return {"task_id": task_id, "total_chars": len(text), "offset": offset, "diff": page,

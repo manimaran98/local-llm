@@ -98,7 +98,8 @@ server and saves the result and diff to `e2e/runs/`.
 | Max model steps | `agent.run_task(max_steps=)` | 40 |
 | Command allowlist | `policy.COMMANDS` | see *Languages and check commands* |
 | PHP executable | env `WORKER_PHP` (e.g. Herd/Laragon `php.exe`) | `php` on PATH |
-| Always-restricted paths | `policy.ALWAYS_RESTRICTED` | `.git`, `.env*`, `*.pem`, `*.key` |
+| Always-restricted paths | `policy.ALWAYS_RESTRICTED` | `.git`; at any depth: `.env*`, `auth.json`, `id_rsa*`, `id_ed25519*`, `application-prod*.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks` |
+| Extra env vars for check commands | env `WORKER_ENV_PASSTHROUGH` (comma-separated names) | none; only `policy.ENV_ALLOW` toolchain vars pass |
 | Ollama URL | `agent.OLLAMA_URL` | `http://127.0.0.1:11434` |
 
 To switch to the fallback model, set `WORKER_MODEL` to `mimo-v2.6:9b-q4_K_M` in
@@ -141,12 +142,17 @@ Statuses: `running`, `finished`, `rejected_out_of_scope`, `cancelled`,
 
 ## Permissions and trust
 
-- **Reads:** anything inside the task worktree except restricted paths.
+- **Reads:** anything inside the task worktree except restricted paths; `search` and
+  `list_files` skip restricted files and never read through junctions.
 - **Writes:** only `allowed_paths`; enforced per call **and** by a `git status`
   check after the task.
 - **Commands:** only the allowlisted check commands, no arguments except test
   file paths for pytest/pest/artisan; 120–600 s timeouts. `npm test`, the
-  Maven/Gradle wrappers and test files run project-defined code.
+  Maven/Gradle wrappers and test files run project-defined code. They get only
+  toolchain env vars (`policy.ENV_ALLOW`), not your tokens; a timeout kills the
+  whole process tree. Untracked build output outside `allowed_paths`
+  (`__pycache__`, `target`, `build`, `.gradle`, new `Cargo.lock`) is reported as
+  `generated_files`, not as a scope violation, and is left out of the diff.
 - **Execution trust level 1:** tests the worker writes run with your Windows
   user permissions. Don't point it at repos containing secrets.
 - **Network:** the worker talks only to Ollama on `127.0.0.1`.

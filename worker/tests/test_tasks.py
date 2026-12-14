@@ -216,3 +216,12 @@ def test_diff_paging(tmp_path, repo):
     assert len(p1["diff"]) == 1000 and p1["next_offset"] == 1000
     p2 = m.diff("T-1", offset=p1["next_offset"], max_chars=10**6)
     assert p2["next_offset"] is None and p1["diff"] + p2["diff"] == m.diff("T-1", max_chars=10**6)["diff"]
+
+
+def test_corrupt_task_json_does_not_block_startup(tmp_path):
+    bad = tmp_path / "state" / "tasks" / "bad"
+    bad.mkdir(parents=True)
+    (bad / "task.json").write_text("{half written")
+    m = mgr(tmp_path, FakeClient())  # must not raise
+    with pytest.raises(TaskError, match="corrupt"):
+        m.result("bad")

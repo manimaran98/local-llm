@@ -1,5 +1,7 @@
 """Workspace tool behaviour that broke on a real PHP/Laravel repo (2026-12-14)."""
 
+import subprocess
+
 import pytest
 
 from worker.agent import Workspace
@@ -36,3 +38,16 @@ def test_search_single_file_path(ws):
 
 def test_list_files_skips_vendor(ws):
     assert "vendor" not in ws.list_files()
+
+
+def test_search_and_list_never_expose_restricted_files(tmp_path, tmp_path_factory):
+    for f, text in {".env": "DB_PASSWORD=x", "backend/.env": "TOKEN=x", "private/notes.txt": "TOKEN=x",
+                    "app/Config.php": "TOKEN placeholder"}.items():
+        (tmp_path / f).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / f).write_text(text)
+    outside = tmp_path_factory.mktemp("outside")
+    (outside / "leak.txt").write_text("TOKEN=outside")
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(tmp_path / "app" / "link"), str(outside)], capture_output=True)
+    w = Workspace(tmp_path, ["app/*"], ["private/*"])
+    assert w.search("TOKEN|PASSWORD") == "app/Config.php:1: TOKEN placeholder"
+    assert w.list_files() == "app/Config.php"

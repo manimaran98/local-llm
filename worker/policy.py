@@ -11,8 +11,11 @@ import subprocess
 import sys
 from pathlib import Path
 
-# Always off-limits, whatever the task contract says.
-ALWAYS_RESTRICTED = [".git", ".git/*", ".env", ".env.*", "*.pem", "*.key"]
+# Always off-limits, whatever the task contract says. Each name is listed bare (repo root)
+# and as "*/name" (any depth; fnmatch's * crosses "/").
+_SECRETS = [".env", ".env.*", "auth.json", "id_rsa*", "id_ed25519*", "application-prod*.*",
+            "*.pem", "*.key", "*.p12", "*.pfx", "*.jks"]
+ALWAYS_RESTRICTED = [".git", ".git/*"] + _SECRETS + [f"*/{p}" for p in _SECRETS]
 
 
 class PolicyError(Exception):
@@ -21,6 +24,17 @@ class PolicyError(Exception):
 
 def _matches(rel: str, globs: list[str]) -> bool:
     return any(fnmatch.fnmatch(rel, g) for g in globs)
+
+
+def is_restricted(rel: str, restricted: list[str]) -> bool:
+    return _matches(rel, restricted + ALWAYS_RESTRICTED)
+
+
+def atomic_write(p: Path, text: str) -> None:
+    """Write via a temp file + rename, so a crash never leaves a half-written file."""
+    tmp = p.with_name(f".{p.name}.lw-tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, p)
 
 
 def resolve_path(root, rel: str, allowed: list[str], restricted: list[str],
@@ -35,7 +49,7 @@ def resolve_path(root, rel: str, allowed: list[str], restricted: list[str],
     if p != root and root not in p.parents:
         raise PolicyError(f"path is outside the workspace: {rel}")
     r = p.relative_to(root).as_posix()
-    if _matches(r, restricted + ALWAYS_RESTRICTED):
+    if is_restricted(r, restricted):
         raise PolicyError(f"path is restricted: {r}")
     if write and not _matches(r, allowed):
         raise PolicyError(f"path is not in allowed_paths: {r}")
@@ -50,22 +64,39 @@ def _status(root) -> list[tuple[str, str]]:
     return [(line[:2], line[3:].strip().strip('"')) for line in out.splitlines() if line.strip()]
 
 
-def changed_files(root) -> list[str]:
-    """Tracked and untracked changes vs HEAD, as repo-relative posix paths."""
-    return [f for _, f in _status(root)]
-
-
-# Lock files a check command creates when the repo doesn't track one (e.g. `cargo test`
-# on a library). Tolerated only when NEW; a modified tracked lock file means dependencies
-# changed and is still a violation.
+# Output a check command creates in repos that don't gitignore it: a lock file (`cargo test`
+# on a library) or a build/cache folder. Tolerated only when NEW (untracked, or intent-to-add
+# from an earlier diff) and outside allowed_paths, so nothing the model can write is ever hidden.
+# A modified tracked file here (e.g. Cargo.lock) means dependencies changed: still a violation.
 GENERATED_IF_NEW = {"Cargo.lock"}
+GENERATED_DIRS = {"__pycache__", ".pytest_cache", "target", "build", ".gradle"}
+
+
+def _generated(code: str, f: str, allowed: list[str]) -> bool:
+    return (code in ("??", " A") and not _matches(f, allowed) and not is_restricted(f, [])
+            and (f in GENERATED_IF_NEW or bool(GENERATED_DIRS & set(f.split("/")[:-1]))))
+
+
+def changed_files(root, allowed: list[str] | None = None) -> list[str]:
+    """Tracked and untracked changes vs HEAD, as repo-relative posix paths.
+    With `allowed`, generated output (see _generated) is left out."""
+    return [f for c, f in _status(root) if allowed is None or not _generated(c, f, allowed)]
+
+
+def generated_files(root, allowed: list[str]) -> list[str]:
+    return [f for c, f in _status(root) if _generated(c, f, allowed)]
+
+
+def untracked_files(root, allowed: list[str]) -> list[str]:
+    """New files that belong in the diff (generated output excluded)."""
+    return [f for c, f in _status(root) if c == "??" and not _generated(c, f, allowed)]
 
 
 def scope_violations(root, allowed: list[str], restricted: list[str]) -> list[str]:
     """Changed files that fall outside allowed_paths or inside restricted_paths."""
     return [f for code, f in _status(root)
-            if not (code == "??" and f in GENERATED_IF_NEW)
-            and (not _matches(f, allowed) or _matches(f, restricted + ALWAYS_RESTRICTED))]
+            if is_restricted(f, restricted)
+            or (not _matches(f, allowed) and not _generated(code, f, allowed))]
 
 
 PHP = os.environ.get("WORKER_PHP", "php")  # e.g. a Herd/Laragon php.exe path
@@ -106,15 +137,50 @@ def run_command(root, name: str, paths: list[str], restricted: list[str], env: d
                 "stderr": f"{spec['argv'][0]} not found (not installed, not on PATH, or no wrapper in the repo)"}
     args = [str(resolve_path(root, p, [], restricted)) for p in paths]
     argv = [exe] + [a.replace("{root}", str(root)) for a in spec["argv"][1:]] + args
-    full_env = {**os.environ, "CI": "1", **(env or {})}  # CI=1 stops jest/vitest watch mode
+    # CI=1 stops jest/vitest watch mode; no bytecode keeps __pycache__ out of the worktree.
+    full_env = {**check_env(), "CI": "1", "PYTHONDONTWRITEBYTECODE": "1", **(env or {})}
     timeout = spec["timeout"]
+    p = subprocess.Popen(argv, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                         encoding="utf-8", errors="replace", env=full_env,
+                         start_new_session=os.name != "nt")
     try:
-        cp = subprocess.run(argv, cwd=root, capture_output=True, text=True, encoding="utf-8",
-                            errors="replace", timeout=timeout, env=full_env)
-        return {"exit_code": cp.returncode, "stdout": cp.stdout, "stderr": cp.stderr}
-    except subprocess.TimeoutExpired as e:
-        out = e.stdout.decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+        out, err = p.communicate(timeout=timeout)
+        return {"exit_code": p.returncode, "stdout": out, "stderr": err}
+    except subprocess.TimeoutExpired:
+        kill_tree(p)
+        out, _ = p.communicate()
         return {"exit_code": None, "stdout": out, "stderr": f"timed out after {timeout}s"}
+
+
+# Environment passed to check commands: what toolchains need to start, nothing else, so the
+# developer's API keys and tokens never reach test code. Extend with WORKER_ENV_PASSTHROUGH
+# (comma-separated names) when a project needs more.
+ENV_ALLOW = {
+    "PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "OS", "TEMP", "TMP", "TMPDIR",
+    "USERPROFILE", "USERNAME", "HOMEDRIVE", "HOMEPATH", "HOME", "APPDATA", "LOCALAPPDATA",
+    "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432", "COMMONPROGRAMFILES",
+    "COMMONPROGRAMFILES(X86)", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
+    "LANG", "LC_ALL", "TZ", "JAVA_HOME", "GRADLE_USER_HOME", "MAVEN_OPTS", "CARGO_HOME", "RUSTUP_HOME",
+    "NVM_HOME", "NVM_SYMLINK", "VIRTUAL_ENV",
+}
+
+
+def check_env() -> dict:
+    allow = ENV_ALLOW | {n.strip().upper() for n in os.environ.get("WORKER_ENV_PASSTHROUGH", "").split(",")}
+    return {k: v for k, v in os.environ.items() if k.upper() in allow}
+
+
+def kill_tree(p: subprocess.Popen) -> None:
+    """Kill a process and all its descendants (mvnw.cmd -> java, npm.cmd -> node)."""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
+    else:
+        import signal
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    p.kill()  # no-op if already gone
 
 
 def detect_commands(root) -> list[str]:

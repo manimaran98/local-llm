@@ -11,7 +11,7 @@ from pathlib import Path
 
 import ollama
 
-from worker.policy import PolicyError, resolve_path, run_command
+from worker.policy import PolicyError, atomic_write, is_restricted, resolve_path, run_command
 
 OLLAMA_URL = "http://127.0.0.1:11434"
 # Phase 1 choice (bench/PHASE1_RESULTS.md); fallback: mimo-v2.6:9b-q4_K_M
@@ -74,10 +74,19 @@ class Workspace:
     def _p(self, path, write=False):
         return resolve_path(self.root, path, self.allowed, self.restricted, write)
 
+    def _visible(self, f: Path) -> bool:
+        """A file the model may see in listings and search: not skipped, not restricted."""
+        rel = f.relative_to(self.root)
+        if not f.is_file() or SKIP_DIRS & set(rel.parts):
+            return False
+        real = f.resolve()  # rglob follows junctions: judge where the file really is
+        return (self.root in real.parents
+                and not is_restricted(rel.as_posix(), self.restricted)
+                and not is_restricted(real.relative_to(self.root).as_posix(), self.restricted))
+
     def list_files(self, path="."):
         base = self._p(path)
-        files = [f.relative_to(self.root).as_posix() for f in sorted(base.rglob("*"))
-                 if f.is_file() and not SKIP_DIRS & set(f.relative_to(self.root).parts)]
+        files = [f.relative_to(self.root).as_posix() for f in sorted(base.rglob("*")) if self._visible(f)]
         return "\n".join(files[:300]) or "(empty)"
 
     def read_file(self, path, start_line=1):
@@ -93,8 +102,7 @@ class Workspace:
         rx, hits = re.compile(pattern), []
         base = self._p(path)
         for f in [base] if base.is_file() else sorted(base.rglob("*")):
-            rel = f.relative_to(self.root)
-            if not f.is_file() or SKIP_DIRS & set(rel.parts) or f.stat().st_size > MAX_SEARCH_FILE:
+            if not self._visible(f) or f.stat().st_size > MAX_SEARCH_FILE:
                 continue
             data = f.read_bytes()
             if b"\0" in data[:4096]:  # binary
@@ -107,7 +115,7 @@ class Workspace:
     def write_file(self, path, content):
         p = self._p(path, write=True)
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(content, encoding="utf-8")
+        atomic_write(p, content)
         return f"wrote {path}"
 
     def replace_in_file(self, path, old, new):
@@ -116,7 +124,7 @@ class Workspace:
         n = text.count(old)
         if n != 1:
             return f"error: old text found {n} times, must be exactly 1"
-        p.write_text(text.replace(old, new), encoding="utf-8")
+        atomic_write(p, text.replace(old, new))
         return f"edited {path}"
 
     def run_tests(self, command=None, paths=None):
