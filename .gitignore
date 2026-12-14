@@ -4,3 +4,4 @@ __pycache__/
 bench/work/
 .worker/
 e2e/notes/
+bench/java-templates/

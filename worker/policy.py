@@ -127,7 +127,8 @@ COMMANDS = {
     "cargo check": {"argv": ["cargo", "check", "--quiet", "--all-targets"], "timeout": 600},
     "maven test": {"argv": ["{root}/mvnw.cmd", "-q", "-B", "test"], "timeout": 600,
                    "junit_globs": ["**/target/surefire-reports/TEST-*.xml"]},
-    "gradle test": {"argv": ["{root}/gradlew.bat", "test", "-q", "--console=plain"], "timeout": 600,
+    # --rerun: an up-to-date test task would "pass" in ~1 s without running anything (seen in M3).
+    "gradle test": {"argv": ["{root}/gradlew.bat", "test", "--rerun", "-q", "--console=plain"], "timeout": 600,
                     "junit_globs": ["**/build/test-results/**/TEST-*.xml"]},
     "npm test": {"argv": ["npm.cmd", "test", "--silent"], "timeout": 300},
     "npm run lint": {"argv": ["npm.cmd", "run", "lint", "--silent"], "timeout": 300},
