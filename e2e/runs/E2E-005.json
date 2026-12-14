@@ -1,0 +1,65 @@
+{
+ "contract": {
+  "task_id": "E2E-005",
+  "repository_root": "D:\\local-llm\\e2e\\notes",
+  "objective": "Refactor notes/cli.py main() from an if/elif chain into one handler function per command, with no behaviour change.",
+  "context": "notes/cli.py main() dispatches on args.command with if/elif and catches NoteNotFound (exit 1) and ValueError (exit 2) around all commands. Existing tests in tests/test_cli.py must keep passing unchanged.",
+  "allowed_paths": [
+   "notes/cli.py"
+  ],
+  "restricted_paths": [
+   "conftest.py"
+  ],
+  "requirements": [
+   "Create module-level functions cmd_add, cmd_list, cmd_show, cmd_delete, each with signature (store, args, out) -> int returning the exit code.",
+   "main() must dispatch through a dict mapping command name to handler (or argparse set_defaults(func=...)); no if/elif chain on args.command remains.",
+   "Keep the NoteNotFound / ValueError handling in main() with identical messages and exit codes.",
+   "Output, exit codes, argument parsing and the public main(argv, out) signature must not change at all.",
+   "Do not edit tests or other files."
+  ],
+  "acceptance_criteria": [
+   "Full existing test suite passes unchanged with pytest",
+   "No behaviour change for any command"
+  ],
+  "permitted_commands": [
+   "pytest"
+  ]
+ },
+ "result": {
+  "task_id": "E2E-005",
+  "status": "finished",
+  "error": null,
+  "report": {
+   "summary": "Refactored notes/cli.py main() from an if/elif chain to a dispatch dict approach:\n\n- Created four module-level handler functions: cmd_add, cmd_list, cmd_show, cmd_delete, each with signature (store, args, out) -> int returning the exit code.\n- Created a _COMMANDS dict mapping command names to these handlers.\n- Replaced the if/elif chain with a single dict lookup: `handler = _COMMANDS[args.command]; return handler(store, args, out)`\n- Preserved identical NoteNotFound (exit 1) and ValueError (exit 2) error handling with the same messages.\n- The main(argv, out) signature, output, exit codes, and argument parsing remain unchanged.\n\nBoth existing tests pass unchanged (2/2).",
+   "files_changed": [
+    "notes/cli.py"
+   ]
+  },
+  "changed_files": [
+   "notes/cli.py"
+  ],
+  "scope_violations": [],
+  "metrics": {
+   "steps": 5,
+   "tool_calls": 6,
+   "bad_tool_calls": 0,
+   "policy_rejections": 0,
+   "no_tool_turns": 0,
+   "eval_tokens": 1296,
+   "eval_seconds": 12.096565,
+   "seconds": 14.5,
+   "tokens_per_s": 107.1
+  },
+  "branch": "worker/E2E-005",
+  "worktree": "D:\\local-llm\\.worker\\tasks\\E2E-005\\worktree",
+  "base_commit": "ceac8897ef15222e74f11bc3132942d620d4f7e2",
+  "test_runs": [
+   {
+    "exit_code": 0,
+    "stdout_tail": "..                                                                       [100%]\n2 passed in 0.06s\n",
+    "stderr_tail": ""
+   }
+  ]
+ },
+ "diff": "diff --git a/notes/cli.py b/notes/cli.py\nindex 0245e74..3c7ebab 100644\n--- a/notes/cli.py\n+++ b/notes/cli.py\n@@ -35,32 +35,53 @@ def format_line(note) -> str:\n     return f\"{note.id:>3}  {note.title}{tags}\"\n \n \n+def cmd_add(store, args, out) -> int:\n+    note = store.add(args.title, args.body, args.tags)\n+    print(f\"added {note.id}\", file=out)\n+    return 0\n+\n+\n+def cmd_list(store, args, out) -> int:\n+    for note in store.list():\n+        print(format_line(note), file=out)\n+    return 0\n+\n+\n+def cmd_show(store, args, out) -> int:\n+    note = store.get(args.id)\n+    print(format_line(note), file=out)\n+    if note.body:\n+        print(f\"\\n{note.body}\", file=out)\n+    return 0\n+\n+\n+def cmd_delete(store, args, out) -> int:\n+    store.delete(args.id)\n+    print(f\"deleted {args.id}\", file=out)\n+    return 0\n+\n+\n+_COMMANDS = {\n+    \"add\": cmd_add,\n+    \"list\": cmd_list,\n+    \"show\": cmd_show,\n+    \"delete\": cmd_delete,\n+}\n+\n+\n def main(argv: list[str] | None = None, out=None) -> int:\n     out = out or sys.stdout\n     args = build_parser().parse_args(argv)\n     store = NoteStore(args.file)\n     try:\n-        if args.command == \"add\":\n-            note = store.add(args.title, args.body, args.tags)\n-            print(f\"added {note.id}\", file=out)\n-        elif args.command == \"list\":\n-            for note in store.list():\n-                print(format_line(note), file=out)\n-        elif args.command == \"show\":\n-            note = store.get(args.id)\n-            print(format_line(note), file=out)\n-            if note.body:\n-                print(f\"\\n{note.body}\", file=out)\n-        elif args.command == \"delete\":\n-            store.delete(args.id)\n-            print(f\"deleted {args.id}\", file=out)\n+        handler = _COMMANDS[args.command]\n+        return handler(store, args, out)\n     except NoteNotFound as e:\n         print(f\"error: no note with id {e.args[0]}\", file=out)\n         return 1\n     except ValueError as e:\n         print(f\"error: {e}\", file=out)\n         return 2\n-    return 0\n \n \n if __name__ == \"__main__\":\n"
+}

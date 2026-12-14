@@ -1,0 +1,69 @@
+{
+ "contract": {
+  "task_id": "E2E-002",
+  "continue_task": "E2E-001",
+  "repository_root": "D:\\local-llm\\e2e\\notes",
+  "objective": "Review corrections for E2E-001 (tag filtering). Keep all existing behaviour; make only these three fixes.",
+  "context": "Your previous changes for `notes list --tag` are already in the working tree. They work, but review found three issues.",
+  "allowed_paths": [
+   "notes/cli.py",
+   "tests/test_cli.py"
+  ],
+  "restricted_paths": [
+   "conftest.py"
+  ],
+  "requirements": [
+   "In notes/cli.py rename the list subparser variable `l` to `ls` (single-letter `l` is ambiguous).",
+   "Give the list `--tag` argument help text: \"only notes with this tag (case-insensitive)\".",
+   "Add a test in tests/test_cli.py proving that plain `list` on an empty store prints nothing and exits 0."
+  ],
+  "acceptance_criteria": [
+   "All tests pass with pytest",
+   "No other changes"
+  ],
+  "permitted_commands": [
+   "pytest"
+  ]
+ },
+ "result": {
+  "task_id": "E2E-002",
+  "status": "finished",
+  "error": null,
+  "report": {
+   "summary": "Completed E2E-002 with three fixes:\n1. Renamed subparser variable `l` to `ls` in notes/cli.py for clarity.\n2. Added help text \"only notes with this tag (case-insensitive)\" to the list --tag argument.\n3. Added test_list_empty_store in tests/test_cli.py verifying plain `list` on empty store outputs nothing and exits 0.\n\nAll 5 tests pass.",
+   "files_changed": [
+    "notes/cli.py",
+    "tests/test_cli.py"
+   ]
+  },
+  "changed_files": [
+   "notes/cli.py",
+   "notes/store.py",
+   "tests/test_cli.py",
+   "tests/test_store.py"
+  ],
+  "scope_violations": [],
+  "metrics": {
+   "steps": 6,
+   "tool_calls": 9,
+   "bad_tool_calls": 0,
+   "policy_rejections": 0,
+   "no_tool_turns": 0,
+   "eval_tokens": 1200,
+   "eval_seconds": 11.174724,
+   "seconds": 14.4,
+   "tokens_per_s": 107.4
+  },
+  "branch": "worker/E2E-001",
+  "worktree": "D:\\local-llm\\.worker\\tasks\\E2E-001\\worktree",
+  "base_commit": "ceac8897ef15222e74f11bc3132942d620d4f7e2",
+  "test_runs": [
+   {
+    "exit_code": 0,
+    "stdout_tail": ".....                                                                    [100%]\n5 passed in 0.07s\n",
+    "stderr_tail": ""
+   }
+  ]
+ },
+ "diff": "diff --git a/notes/cli.py b/notes/cli.py\nindex 0245e74..9c4ad99 100644\n--- a/notes/cli.py\n+++ b/notes/cli.py\n@@ -20,7 +20,8 @@ def build_parser() -> argparse.ArgumentParser:\n     a.add_argument(\"--body\", default=\"\")\n     a.add_argument(\"--tag\", action=\"append\", default=[], dest=\"tags\", help=\"repeatable\")\n \n-    sub.add_parser(\"list\", help=\"list notes\")\n+    ls = sub.add_parser(\"list\", help=\"list notes\")\n+    ls.add_argument(\"--tag\", default=None, help=\"only notes with this tag (case-insensitive)\")\n \n     s = sub.add_parser(\"show\", help=\"show one note\")\n     s.add_argument(\"id\", type=int)\n@@ -44,8 +45,12 @@ def main(argv: list[str] | None = None, out=None) -> int:\n             note = store.add(args.title, args.body, args.tags)\n             print(f\"added {note.id}\", file=out)\n         elif args.command == \"list\":\n-            for note in store.list():\n-                print(format_line(note), file=out)\n+            notes = store.list(tag=args.tag)\n+            if not notes and args.tag is not None:\n+                print(f\"no notes tagged {args.tag}\", file=out)\n+            else:\n+                for note in notes:\n+                    print(format_line(note), file=out)\n         elif args.command == \"show\":\n             note = store.get(args.id)\n             print(format_line(note), file=out)\ndiff --git a/notes/store.py b/notes/store.py\nindex 7c31358..689f09c 100644\n--- a/notes/store.py\n+++ b/notes/store.py\n@@ -56,6 +56,10 @@ class NoteStore:\n         del self._notes[note_id]\n         self._save()\n \n-    def list(self) -> list[Note]:\n-        \"\"\"All notes, oldest first.\"\"\"\n-        return sorted(self._notes.values(), key=lambda n: n.id)\n+    def list(self, tag: str | None = None) -> list[Note]:\n+        \"\"\"All notes, oldest first. If tag is given, filter case-insensitively.\"\"\"\n+        notes = sorted(self._notes.values(), key=lambda n: n.id)\n+        if tag is None:\n+            return notes\n+        tag_lower = tag.lower()\n+        return [n for n in notes if any(t.lower() == tag_lower for t in n.tags)]\ndiff --git a/tests/test_cli.py b/tests/test_cli.py\nindex ad02333..d0ed900 100644\n--- a/tests/test_cli.py\n+++ b/tests/test_cli.py\n@@ -22,3 +22,25 @@ def test_add_list_show_delete(tmp_path):\n def test_errors(tmp_path):\n     assert run(tmp_path, \"show\", \"9\") == (1, \"error: no note with id 9\\n\")\n     assert run(tmp_path, \"add\", \" \")[0] == 2\n+\n+\n+def test_list_tag_filtering(tmp_path):\n+    run(tmp_path, \"add\", \"alpha\", \"--tag\", \"work\")\n+    run(tmp_path, \"add\", \"beta\", \"--tag\", \"Home\")\n+    run(tmp_path, \"add\", \"gamma\", \"--tag\", \"WORK\")\n+    code, out = run(tmp_path, \"list\", \"--tag\", \"work\")\n+    assert code == 0\n+    assert out.splitlines() == [\"  1  alpha [work]\", \"  3  gamma [WORK]\"]\n+\n+\n+def test_list_tag_no_match(tmp_path):\n+    run(tmp_path, \"add\", \"alpha\", \"--tag\", \"work\")\n+    code, out = run(tmp_path, \"list\", \"--tag\", \"missing\")\n+    assert code == 0\n+    assert out == \"no notes tagged missing\\n\"\n+\n+\n+def test_list_empty_store(tmp_path):\n+    code, out = run(tmp_path, \"list\")\n+    assert code == 0\n+    assert out == \"\"\ndiff --git a/tests/test_store.py b/tests/test_store.py\nindex 0f365d9..0590bbb 100644\n--- a/tests/test_store.py\n+++ b/tests/test_store.py\n@@ -29,3 +29,25 @@ def test_delete_and_missing(store):\n         store.get(1)\n     with pytest.raises(NoteNotFound):\n         store.delete(1)\n+\n+\n+def test_list_tag_filtering(store):\n+    store.add(\"alpha\", tags=[\"work\"])\n+    store.add(\"beta\", tags=[\"Home\"])\n+    store.add(\"gamma\", tags=[\"WORK\"])\n+    store.add(\"delta\", tags=[\"personal\"])\n+    # case-insensitive match\n+    assert [n.title for n in store.list(tag=\"work\")] == [\"alpha\", \"gamma\"]\n+    assert [n.title for n in store.list(tag=\"WORK\")] == [\"alpha\", \"gamma\"]\n+    assert [n.title for n in store.list(tag=\"Home\")] == [\"beta\"]\n+    # no match\n+    assert store.list(tag=\"missing\") == []\n+\n+\n+def test_list_tag_preserves_order(store):\n+    store.add(\"first\", tags=[\"a\"])\n+    store.add(\"second\", tags=[\"b\"])\n+    store.add(\"third\", tags=[\"a\"])\n+    store.add(\"fourth\", tags=[\"b\"])\n+    assert [n.title for n in store.list(tag=\"a\")] == [\"first\", \"third\"]\n+    assert [n.title for n in store.list(tag=\"b\")] == [\"second\", \"fourth\"]\n"
+}

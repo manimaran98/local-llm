@@ -1,0 +1,21 @@
+{
+  "task_id": "E2E-001",
+  "repository_root": "D:\\local-llm\\e2e\\notes",
+  "objective": "Add tag filtering: `notes list --tag TAG` shows only notes that have TAG.",
+  "context": "Small notes CLI. notes/store.py has NoteStore (JSON persistence, list() returns notes oldest first). notes/cli.py builds an argparse parser and prints lines via format_line(). Tests in tests/ use pytest and the main(argv, out=StringIO) pattern in tests/test_cli.py.",
+  "allowed_paths": ["notes/store.py", "notes/cli.py", "tests/*"],
+  "restricted_paths": ["conftest.py"],
+  "requirements": [
+    "NoteStore.list(tag=None): with tag=None behaviour is unchanged; with a tag, return only notes having that tag, compared case-insensitively, keeping oldest-first order.",
+    "CLI: the `list` subcommand accepts an optional `--tag TAG` and uses NoteStore.list(tag=...).",
+    "If `list --tag TAG` matches nothing, print exactly `no notes tagged TAG` (TAG as given by the user) and exit with code 0.",
+    "Plain `list` with no notes keeps printing nothing (do not apply the 'no notes tagged' message there).",
+    "Do not change the Note dataclass, the JSON file format, format_line, or other commands.",
+    "Do not add dependencies."
+  ],
+  "acceptance_criteria": [
+    "New tests in tests/ cover: store filtering incl. case-insensitivity and order, CLI --tag output, and the no-match message",
+    "All tests pass with pytest"
+  ],
+  "permitted_commands": ["pytest"]
+}

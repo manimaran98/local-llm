@@ -1,0 +1,19 @@
+{
+  "task_id": "E2E-002",
+  "continue_task": "E2E-001",
+  "repository_root": "D:\\local-llm\\e2e\\notes",
+  "objective": "Review corrections for E2E-001 (tag filtering). Keep all existing behaviour; make only these three fixes.",
+  "context": "Your previous changes for `notes list --tag` are already in the working tree. They work, but review found three issues.",
+  "allowed_paths": ["notes/cli.py", "tests/test_cli.py"],
+  "restricted_paths": ["conftest.py"],
+  "requirements": [
+    "In notes/cli.py rename the list subparser variable `l` to `ls` (single-letter `l` is ambiguous).",
+    "Give the list `--tag` argument help text: \"only notes with this tag (case-insensitive)\".",
+    "Add a test in tests/test_cli.py proving that plain `list` on an empty store prints nothing and exits 0."
+  ],
+  "acceptance_criteria": [
+    "All tests pass with pytest",
+    "No other changes"
+  ],
+  "permitted_commands": ["pytest"]
+}

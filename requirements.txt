@@ -1,0 +1,4 @@
+# Direct dependencies of the local worker, pinned to the versions tested on 2026-12-14.
+mcp[cli]==2.3.0
+ollama==0.6.5
+pytest==9.2.0

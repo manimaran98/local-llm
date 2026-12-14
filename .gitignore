@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+*.pyc
+bench/work/
+.worker/
+e2e/notes/

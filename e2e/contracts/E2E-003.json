@@ -1,0 +1,20 @@
+{
+  "task_id": "E2E-003",
+  "repository_root": "D:\\local-llm\\e2e\\notes",
+  "objective": "Add `edit` and `search` commands to the notes app (store + CLI + tests).",
+  "context": "Notes CLI. notes/store.py: NoteStore with add/get/delete/list, saves to JSON on every mutation, raises NoteNotFound for missing ids and ValueError for empty titles. notes/cli.py: argparse subcommands handled in main(argv, out); errors print `error: ...` and return 1 (not found) or 2 (ValueError). Tests use main([...], out=StringIO).",
+  "allowed_paths": ["notes/store.py", "notes/cli.py", "tests/*"],
+  "restricted_paths": ["conftest.py"],
+  "requirements": [
+    "NoteStore.update(note_id, title=None, body=None, tags=None) -> Note: change only the fields that are not None, save, return the note. A title that is empty after strip raises ValueError (title is stored stripped, like add). Missing id raises NoteNotFound.",
+    "NoteStore.search(text) -> list[Note]: notes whose title or body contains text, case-insensitive, oldest first.",
+    "CLI `edit ID [--title T] [--body B] [--tag X ...]`: --tag is repeatable and, if given at all, replaces the tag list. On success print `updated ID`, exit 0. If none of --title/--body/--tag is given print `error: nothing to update` and exit 2. Missing id uses the existing not-found error (exit 1); empty title uses the existing ValueError handling (exit 2).",
+    "CLI `search TEXT`: print matches with format_line, oldest first, exit 0. No matches: print `no notes matching TEXT` and exit 0.",
+    "Do not change the Note dataclass, JSON format, format_line, or the behaviour of existing commands. No new dependencies."
+  ],
+  "acceptance_criteria": [
+    "Tests in tests/ cover update (each field, persistence, errors), search (title, body, case-insensitivity, order), and both CLI commands including error and no-match paths",
+    "The full test suite passes with pytest (run all of tests/, not one file)"
+  ],
+  "permitted_commands": ["pytest"]
+}

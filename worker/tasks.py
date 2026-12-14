@@ -1,0 +1,201 @@
+"""Task manager: one task at a time, each in its own Git worktree.
+
+State lives on disk under STATE_DIR/tasks/<task_id>/ (task.json, log.txt,
+transcript.json) because on Windows Claude Code kills the MCP server's process
+tree on shutdown; tasks found "running" at startup are marked "interrupted".
+
+Worktrees are never deleted here. Removing one (`git worktree remove`) is a
+developer decision.
+"""
+
+import json
+import re
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+from worker import agent
+from worker.policy import COMMANDS, changed_files, scope_violations
+
+STATE_DIR = Path(__file__).resolve().parent.parent / ".worker"
+TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+REQUIRED = ["task_id", "objective", "repository_root", "allowed_paths", "acceptance_criteria"]
+FINAL = {"finished", "rejected_out_of_scope", "cancelled", "timeout", "error",
+         "step_limit", "no_tool_calls", "interrupted"}
+
+
+class TaskError(Exception):
+    pass
+
+
+def _git(cwd, *args):
+    cp = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    if cp.returncode != 0:
+        raise TaskError(f"git {' '.join(args)} failed: {cp.stderr.strip()}")
+    return cp.stdout
+
+
+class TaskManager:
+    def __init__(self, state_dir=STATE_DIR, model=None, client=None, time_limit=600):
+        self.state_dir = Path(state_dir)
+        self.tasks_dir = self.state_dir / "tasks"
+        self.tasks_dir.mkdir(parents=True, exist_ok=True)
+        self.model, self.client, self.time_limit = model or agent.DEFAULT_MODEL, client, time_limit
+        self._lock = threading.Lock()
+        self._running = None  # (task_id, thread, cancel_event)
+        self._progress = {}
+        for f in self.tasks_dir.glob("*/task.json"):  # recover from a killed server
+            t = json.loads(f.read_text(encoding="utf-8"))
+            if t["status"] not in FINAL:
+                t.update(status="interrupted", error="worker stopped while the task was running")
+                f.write_text(json.dumps(t, indent=1), encoding="utf-8")
+
+    # ---------- persistence ----------
+
+    def _dir(self, task_id):
+        if not TASK_ID_RE.match(task_id or ""):
+            raise TaskError(f"invalid task_id: {task_id!r}")
+        return self.tasks_dir / task_id
+
+    def _load(self, task_id):
+        f = self._dir(task_id) / "task.json"
+        if not f.exists():
+            raise TaskError(f"unknown task: {task_id}")
+        return json.loads(f.read_text(encoding="utf-8"))
+
+    def _save(self, t):
+        (self._dir(t["task_id"]) / "task.json").write_text(json.dumps(t, indent=1, default=str), encoding="utf-8")
+
+    def _log(self, task_id, msg):
+        with (self._dir(task_id) / "log.txt").open("a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {msg}\n")
+
+    # ---------- validation ----------
+
+    def _validate(self, c):
+        missing = [k for k in REQUIRED if k not in c]
+        if missing:
+            raise TaskError(f"contract missing fields: {missing}")
+        self._dir(c["task_id"])
+        if (self._dir(c["task_id"]) / "task.json").exists():
+            raise TaskError(f"task_id already used: {c['task_id']}")
+        for k in ("allowed_paths", "restricted_paths", "acceptance_criteria", "permitted_commands"):
+            if k in c and not (isinstance(c[k], list) and all(isinstance(x, str) for x in c[k])):
+                raise TaskError(f"{k} must be a list of strings")
+        bad = set(c.get("permitted_commands", ["pytest"])) - set(COMMANDS)
+        if bad:
+            raise TaskError(f"unsupported permitted_commands: {sorted(bad)}; supported: {sorted(COMMANDS)}")
+        repo = Path(c["repository_root"])
+        if not repo.is_absolute() or not repo.is_dir():
+            raise TaskError("repository_root must be an absolute path to an existing directory")
+        top = Path(_git(repo, "rev-parse", "--show-toplevel").strip()).resolve()
+        if top != repo.resolve():
+            raise TaskError(f"repository_root must be the repository top level: {top}")
+        if _git(repo, "status", "--porcelain").strip():
+            raise TaskError("working tree is not clean; commit or stash changes first (developer decision)")
+        return repo.resolve()
+
+    # ---------- public API (used by the MCP server) ----------
+
+    def submit(self, contract: dict) -> dict:
+        """Start a task. With `continue_task` set to an earlier task id, the task is a
+        correction: it reuses that task's worktree (seeing its uncommitted changes),
+        and its allowed_paths are unioned with the earlier task's."""
+        with self._lock:
+            if self._running and self._running[1].is_alive():
+                raise TaskError(f"task {self._running[0]} is still running; one task at a time")
+            repo = self._validate(contract)
+            tid = contract["task_id"]
+            parent_id = contract.get("continue_task")
+            if parent_id:
+                parent = self._load(parent_id)
+                if Path(parent["repository_root"]) != repo:
+                    raise TaskError("continue_task belongs to a different repository_root")
+                if not Path(parent.get("worktree", "")).is_dir():
+                    raise TaskError(f"worktree of {parent_id} no longer exists")
+                prev = parent["contract"]["allowed_paths"]
+                contract["allowed_paths"] = prev + [p for p in contract["allowed_paths"] if p not in prev]
+            d = self._dir(tid)
+            d.mkdir(parents=True)
+            base_branch = _git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip()
+            if parent_id:
+                branch, wt, base = parent["branch"], Path(parent["worktree"]), parent["base_commit"]
+                note = f"continuing {parent_id} in {wt} (branch {branch})"
+            else:
+                branch, wt = f"worker/{tid}", d / "worktree"
+                base = _git(repo, "rev-parse", "HEAD").strip()
+                _git(repo, "worktree", "add", "-b", branch, str(wt), base)
+                note = f"created branch {branch} at {base[:10]} (from {base_branch}); worktree {wt}"
+            t = {"task_id": tid, "status": "running", "model": self.model, "contract": contract,
+                 "repository_root": str(repo), "base_branch": base_branch, "base_commit": base,
+                 "continue_task": parent_id, "branch": branch, "worktree": str(wt),
+                 "created": time.strftime("%Y-%m-%dT%H:%M:%S")}
+            self._save(t)
+            self._log(tid, note)
+            cancel = threading.Event()
+            th = threading.Thread(target=self._run, args=(t, cancel), daemon=True)
+            self._running = (tid, th, cancel)
+            th.start()
+            return {"task_id": tid, "status": "running", "branch": branch, "worktree": str(wt)}
+
+    def _run(self, t, cancel):
+        tid = t["task_id"]
+        try:
+            r = agent.run_task(t["contract"], self.model, t["worktree"], time_limit=self.time_limit,
+                               cancel=cancel, client=self.client,
+                               progress=lambda m: self._progress.__setitem__(tid, dict(m)))
+            (self._dir(tid) / "transcript.json").write_text(
+                json.dumps(r.pop("transcript"), indent=1, default=str), encoding="utf-8")
+            c = t["contract"]
+            violations = scope_violations(t["worktree"], c["allowed_paths"], c.get("restricted_paths", []))
+            status = "rejected_out_of_scope" if violations else r["status"]
+            t.update(status=status, report=r["report"], metrics=r["metrics"], test_runs=r["test_runs"],
+                     scope_violations=violations, changed_files=changed_files(t["worktree"]))
+        except Exception as e:  # never leave a task stuck in "running"
+            t.update(status="error", error=f"{type(e).__name__}: {e}")
+        t["finished"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        self._save(t)
+        self._log(tid, f"status={t['status']} violations={t.get('scope_violations')} error={t.get('error')}")
+
+    def status(self, task_id) -> dict:
+        t = self._load(task_id)
+        out = {k: t.get(k) for k in ("task_id", "status", "model", "branch", "created", "finished")}
+        if t["status"] == "running":
+            out["progress"] = self._progress.get(task_id, {})
+        return out
+
+    def result(self, task_id) -> dict:
+        t = self._load(task_id)
+        if t["status"] == "running":
+            raise TaskError("task is still running; poll get_task_status")
+        keep = ("task_id", "status", "error", "report", "changed_files", "scope_violations",
+                "metrics", "branch", "worktree", "base_commit")
+        out = {k: t.get(k) for k in keep}
+        out["test_runs"] = [{"exit_code": r["exit_code"], "stdout_tail": r["stdout"][-3000:],
+                             "stderr_tail": r["stderr"][-1000:]} for r in t.get("test_runs", [])]
+        return out
+
+    def cancel(self, task_id) -> dict:
+        self._load(task_id)
+        if self._running and self._running[0] == task_id and self._running[1].is_alive():
+            self._running[2].set()
+            self._log(task_id, "cancel requested")
+            return {"task_id": task_id, "status": "cancelling",
+                    "note": "stops before the next model call; a call in progress finishes first"}
+        return {"task_id": task_id, "status": self._load(task_id)["status"], "note": "not running"}
+
+    def diff(self, task_id, offset=0, max_chars=20000) -> dict:
+        """Diff of the worktree vs the task's base commit, including untracked files, paged."""
+        t = self._load(task_id)
+        wt = t["worktree"]
+        _git(wt, "add", "-A", "--intent-to-add")  # make untracked files show in the diff
+        text = _git(wt, "diff", t["base_commit"])
+        page = text[offset:offset + max_chars]
+        return {"task_id": task_id, "total_chars": len(text), "offset": offset, "diff": page,
+                "next_offset": offset + len(page) if offset + len(page) < len(text) else None}
+
+    def wait(self, timeout=None):
+        """Block until the running task ends (tests, CLI)."""
+        if self._running:
+            self._running[1].join(timeout)

@@ -1,0 +1,20 @@
+{
+  "task_id": "E2E-005",
+  "repository_root": "D:\\local-llm\\e2e\\notes",
+  "objective": "Refactor notes/cli.py main() from an if/elif chain into one handler function per command, with no behaviour change.",
+  "context": "notes/cli.py main() dispatches on args.command with if/elif and catches NoteNotFound (exit 1) and ValueError (exit 2) around all commands. Existing tests in tests/test_cli.py must keep passing unchanged.",
+  "allowed_paths": ["notes/cli.py"],
+  "restricted_paths": ["conftest.py"],
+  "requirements": [
+    "Create module-level functions cmd_add, cmd_list, cmd_show, cmd_delete, each with signature (store, args, out) -> int returning the exit code.",
+    "main() must dispatch through a dict mapping command name to handler (or argparse set_defaults(func=...)); no if/elif chain on args.command remains.",
+    "Keep the NoteNotFound / ValueError handling in main() with identical messages and exit codes.",
+    "Output, exit codes, argument parsing and the public main(argv, out) signature must not change at all.",
+    "Do not edit tests or other files."
+  ],
+  "acceptance_criteria": [
+    "Full existing test suite passes unchanged with pytest",
+    "No behaviour change for any command"
+  ],
+  "permitted_commands": ["pytest"]
+}

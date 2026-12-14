@@ -1,0 +1,19 @@
+{
+  "task_id": "E2E-004",
+  "repository_root": "D:\\local-llm\\e2e\\notes",
+  "objective": "Write thorough edge-case tests for notes/store.py and notes/cli.py. Do not change source code.",
+  "context": "Existing tests (tests/test_store.py, tests/test_cli.py) only cover the happy path. Read both source files fully first; tests should pin down current behaviour exactly.",
+  "allowed_paths": ["tests/*"],
+  "restricted_paths": ["conftest.py"],
+  "requirements": [
+    "Add new test files tests/test_store_edge.py and tests/test_cli_edge.py; keep existing tests unchanged.",
+    "Store: id assignment (including after deleting notes), title stripping and empty/whitespace titles, persistence after every mutation (reload from file), loading an existing file, list order, tags copied not aliased, NoteNotFound for get/delete of missing ids.",
+    "CLI: exact output format of list/show (including tags formatting and the blank line before a body), exit codes for success / not found / invalid title, repeated --tag, and that --file points at the given file.",
+    "Assert exact strings and values, not just truthiness."
+  ],
+  "acceptance_criteria": [
+    "New tests pass against the current code",
+    "Full suite passes with pytest (run all of tests/)"
+  ],
+  "permitted_commands": ["pytest"]
+}
