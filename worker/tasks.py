@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 
 from worker import agent
-from worker.policy import (COMMANDS, atomic_write, changed_files, detect_commands, executable_for,
+from worker.policy import (COMMANDS, atomic_write, change_kinds, changed_files, detect_commands, executable_for,
                            generated_files, scope_violations, untracked_files)
 
 # Gitignored dependency folders linked (Windows junction) from the main checkout
@@ -190,6 +190,7 @@ class TaskManager:
         try:
             r = agent.run_task(t["contract"], self.model, t["worktree"], time_limit=self.time_limit,
                                cancel=cancel, client=self.client, env=t.get("env"),
+                               runs_dir=self._dir(tid) / "runs",
                                progress=lambda m: self._progress.__setitem__(tid, dict(m)))
             (self._dir(tid) / "transcript.json").write_text(
                 json.dumps(r.pop("transcript"), indent=1, default=str), encoding="utf-8")
@@ -197,9 +198,13 @@ class TaskManager:
             wt, allowed = t["worktree"], c["allowed_paths"]
             violations = scope_violations(wt, allowed, c.get("restricted_paths", []))
             status = "rejected_out_of_scope" if violations else r["status"]
-            t.update(status=status, report=r["report"], metrics=r["metrics"], test_runs=r["test_runs"],
+            # Full output lives in runs/<n>/; task.json keeps the tails.
+            runs = [{**{k: v for k, v in x.items() if k not in ("stdout", "stderr")},
+                     "stdout_tail": x["stdout"][-3000:], "stderr_tail": x["stderr"][-1000:]}
+                    for x in r["test_runs"]]
+            t.update(status=status, report=r["report"], metrics=r["metrics"], test_runs=runs,
                      scope_violations=violations, changed_files=changed_files(wt, allowed),
-                     generated_files=generated_files(wt, allowed))
+                     changes=change_kinds(wt, allowed), generated_files=generated_files(wt, allowed))
         except Exception as e:  # never leave a task stuck in "running"
             t.update(status="error", error=f"{type(e).__name__}: {e}")
         t["finished"] = time.strftime("%Y-%m-%dT%H:%M:%S")
@@ -217,13 +222,17 @@ class TaskManager:
         t = self._load(task_id)
         if t["status"] == "running":
             raise TaskError("task is still running; poll get_task_status")
-        keep = ("task_id", "status", "error", "report", "changed_files", "scope_violations",
+        keep = ("task_id", "status", "error", "report", "changes", "changed_files", "scope_violations",
                 "generated_files", "metrics", "branch", "worktree", "base_commit")
         out = {k: t.get(k) for k in keep}
         out["permitted_commands"] = t["contract"].get("permitted_commands")
-        out["test_runs"] = [{"command": r.get("command", "pytest"), "exit_code": r["exit_code"],
-                             "stdout_tail": r["stdout"][-3000:],
-                             "stderr_tail": r["stderr"][-1000:]} for r in t.get("test_runs", [])]
+        out["test_runs"] = [{  # tasks from before Phase 5 stored full stdout instead of tails
+            "command": r.get("command", "pytest"), "exit_code": r["exit_code"],
+            "timed_out": r.get("timed_out"), "duration_s": r.get("duration_s"),
+            "tests": r.get("tests", {"source": "none"}), "run_dir": r.get("run_dir"),
+            "stdout_tail": r.get("stdout_tail", r.get("stdout", ""))[-3000:],
+            "stderr_tail": r.get("stderr_tail", r.get("stderr", ""))[-1000:],
+        } for r in t.get("test_runs", [])]
         return out
 
     def cancel(self, task_id) -> dict:

@@ -64,11 +64,12 @@ TOOLS = [
 
 
 class Workspace:
-    def __init__(self, root, allowed, restricted, permitted_commands=("pytest",), env=None):
+    def __init__(self, root, allowed, restricted, permitted_commands=("pytest",), env=None, runs_dir=None):
         self.root = Path(root).resolve()
         self.allowed, self.restricted = allowed, restricted
         self.permitted = list(permitted_commands)
         self.env = env or {}
+        self.runs_dir = Path(runs_dir) if runs_dir else None  # runs/<n>/: full output + reports
         self.test_runs = []  # evidence: every run_tests result
 
     def _p(self, path, write=False):
@@ -131,10 +132,13 @@ class Workspace:
         command = command or (self.permitted[0] if self.permitted else None)
         if command not in self.permitted:
             raise PolicyError(f"command not permitted for this task: {command}; allowed: {self.permitted}")
-        r = run_command(self.root, command, paths or [], self.restricted, env=self.env)
-        r["command"] = command
+        run_dir = self.runs_dir / str(len(self.test_runs) + 1) if self.runs_dir else None
+        r = run_command(self.root, command, paths or [], self.restricted, env=self.env, run_dir=run_dir)
         self.test_runs.append(r)
-        return f"{command}: exit_code={r['exit_code']}\n{r['stdout'][-4000:]}\n{r['stderr'][-1500:]}"
+        t = r["tests"]
+        counts = (f"tests: {t['passed']} passed, {t['failed']} failed, {t['errors']} errors, "
+                  f"{t['skipped']} skipped\n" if t["source"] != "none" else "")
+        return f"{command}: exit_code={r['exit_code']}\n{counts}{r['stdout'][-4000:]}\n{r['stderr'][-1500:]}"
 
 
 def build_prompt(task: dict) -> str:
@@ -146,12 +150,14 @@ def build_prompt(task: dict) -> str:
 
 
 def run_task(task: dict, model: str = DEFAULT_MODEL, root=None, num_ctx=DEFAULT_NUM_CTX,
-             time_limit=600, max_steps=40, cancel=None, client=None, progress=None, env=None) -> dict:
+             time_limit=600, max_steps=40, cancel=None, client=None, progress=None, env=None,
+             runs_dir=None) -> dict:
     """Run one task. `cancel` is a threading.Event checked between model calls;
     `client` overrides the Ollama client (tests); `progress` gets the metrics dict
-    after every step; `env` is extra environment for check commands."""
+    after every step; `env` is extra environment for check commands; `runs_dir` keeps
+    each check run's full output and reports."""
     permitted = task.get("permitted_commands", ["pytest"])
-    ws = Workspace(root, task["allowed_paths"], task.get("restricted_paths", []), permitted, env)
+    ws = Workspace(root, task["allowed_paths"], task.get("restricted_paths", []), permitted, env, runs_dir)
     tools = []
     for t in TOOLS:
         if t["function"]["name"] == "run_tests":

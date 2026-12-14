@@ -69,7 +69,14 @@ def test_happy_path_runs_in_worktree_and_reports_evidence(tmp_path, repo):
     res = m.result("T-1")
     assert res["status"] == "finished", res
     assert res["changed_files"] == ["src/a.py"] and res["scope_violations"] == []
-    assert res["test_runs"][0]["exit_code"] == 0
+    run = res["test_runs"][0]
+    assert run["exit_code"] == 0 and run["timed_out"] is False and run["duration_s"] > 0
+    assert {k: run["tests"][k] for k in ("passed", "failed", "source")} == {"passed": 1, "failed": 0, "source": "junit"}
+    full = Path(run["run_dir"], "stdout.txt").read_text(encoding="utf-8")
+    assert "1 passed" in full and full.endswith(run["stdout_tail"])
+    assert res["changes"] == {"created": [], "modified": ["src/a.py"], "deleted": []}
+    saved = json.loads((tmp_path / "state" / "tasks" / "T-1" / "task.json").read_text(encoding="utf-8"))
+    assert "stdout" not in saved["test_runs"][0]  # full output lives in runs/<n>/, not task.json
     assert (repo / "src" / "a.py").read_text() == "X = 1\n"  # developer's checkout untouched
     assert "+X = 2" in m.diff("T-1")["diff"]
     assert sub["branch"] == "worker/T-1"

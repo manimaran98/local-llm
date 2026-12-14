@@ -9,7 +9,10 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
+
+from worker import evidence
 
 # Always off-limits, whatever the task contract says. Each name is listed bare (repo root)
 # and as "*/name" (any depth; fnmatch's * crosses "/").
@@ -92,6 +95,16 @@ def untracked_files(root, allowed: list[str]) -> list[str]:
     return [f for c, f in _status(root) if c == "??" and not _generated(c, f, allowed)]
 
 
+def change_kinds(root, allowed: list[str]) -> dict:
+    """Changes vs HEAD split into created / modified / deleted (generated output left out)."""
+    out = {"created": [], "modified": [], "deleted": []}
+    for c, f in _status(root):
+        if not _generated(c, f, allowed):
+            kind = "created" if c == "??" or "A" in c else "deleted" if "D" in c else "modified"
+            out[kind].append(f)
+    return out
+
+
 def scope_violations(root, allowed: list[str], restricted: list[str]) -> list[str]:
     """Changed files that fall outside allowed_paths or inside restricted_paths."""
     return [f for code, f in _status(root)
@@ -105,17 +118,24 @@ PHP = os.environ.get("WORKER_PHP", "php")  # e.g. a Herd/Laragon php.exe path
 # paths=True: the model may append workspace file paths (validated). Everything
 # else takes no arguments. These run project-defined code (test files, npm
 # scripts, build wrappers) with the developer's permissions: trust level 1.
+# junit: extra args that write a JUnit report to "{report}" (the run's folder, outside the
+# worktree). junit_globs: where the tool itself writes reports, relative to the root.
 COMMANDS = {
-    "pytest": {"argv": [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"], "paths": True, "timeout": 120},
+    "pytest": {"argv": [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"], "paths": True,
+               "timeout": 120, "junit": ["--junitxml={report}/junit.xml"]},
     "cargo test": {"argv": ["cargo", "test", "--quiet"], "timeout": 600},
     "cargo check": {"argv": ["cargo", "check", "--quiet", "--all-targets"], "timeout": 600},
-    "maven test": {"argv": ["{root}/mvnw.cmd", "-q", "-B", "test"], "timeout": 600},
-    "gradle test": {"argv": ["{root}/gradlew.bat", "test", "-q", "--console=plain"], "timeout": 600},
+    "maven test": {"argv": ["{root}/mvnw.cmd", "-q", "-B", "test"], "timeout": 600,
+                   "junit_globs": ["**/target/surefire-reports/TEST-*.xml"]},
+    "gradle test": {"argv": ["{root}/gradlew.bat", "test", "-q", "--console=plain"], "timeout": 600,
+                    "junit_globs": ["**/build/test-results/**/TEST-*.xml"]},
     "npm test": {"argv": ["npm.cmd", "test", "--silent"], "timeout": 300},
     "npm run lint": {"argv": ["npm.cmd", "run", "lint", "--silent"], "timeout": 300},
     "tsc": {"argv": ["npx.cmd", "--no-install", "tsc", "--noEmit"], "timeout": 300},
-    "php artisan test": {"argv": [PHP, "artisan", "test"], "paths": True, "timeout": 300},
-    "pest": {"argv": [PHP, "vendor/bin/pest"], "paths": True, "timeout": 300},
+    "php artisan test": {"argv": [PHP, "artisan", "test"], "paths": True, "timeout": 300,
+                         "junit": ["--log-junit", "{report}/junit.xml"]},
+    "pest": {"argv": [PHP, "vendor/bin/pest"], "paths": True, "timeout": 300,
+             "junit": ["--log-junit", "{report}/junit.xml"]},
 }
 
 
@@ -125,31 +145,53 @@ def executable_for(name: str, root) -> str | None:
     return prog if Path(prog).is_file() else shutil.which(prog)
 
 
-def run_command(root, name: str, paths: list[str], restricted: list[str], env: dict | None = None) -> dict:
+def run_command(root, name: str, paths: list[str], restricted: list[str], env: dict | None = None,
+                run_dir=None) -> dict:
+    """Run an allowlisted command and return its evidence. With `run_dir`, full stdout/stderr
+    and JUnit reports are kept there (outside the worktree) and test counts are parsed."""
     if name not in COMMANDS:
         raise PolicyError(f"command not allowed: {name}")
     spec = COMMANDS[name]
     if paths and not spec.get("paths"):
         raise PolicyError(f"{name} does not take paths; run it without arguments")
+    ev = {"command": name, "cwd": str(root), "argv": None, "exit_code": None, "timed_out": False,
+          "duration_s": 0.0, "stdout": "", "stderr": "", "tests": {"source": "none"},
+          "run_dir": str(run_dir) if run_dir else None}
     exe = executable_for(name, root)
     if not exe:
-        return {"exit_code": None, "stdout": "",
-                "stderr": f"{spec['argv'][0]} not found (not installed, not on PATH, or no wrapper in the repo)"}
+        ev["stderr"] = f"{spec['argv'][0]} not found (not installed, not on PATH, or no wrapper in the repo)"
+        return ev
     args = [str(resolve_path(root, p, [], restricted)) for p in paths]
-    argv = [exe] + [a.replace("{root}", str(root)) for a in spec["argv"][1:]] + args
+    report = []
+    if run_dir:
+        run_dir = Path(run_dir)
+        run_dir.mkdir(parents=True, exist_ok=True)
+        report = [a.replace("{report}", str(run_dir)) for a in spec.get("junit", [])]
+    argv = [exe] + [a.replace("{root}", str(root)) for a in spec["argv"][1:]] + report + args
     # CI=1 stops jest/vitest watch mode; no bytecode keeps __pycache__ out of the worktree.
     full_env = {**check_env(), "CI": "1", "PYTHONDONTWRITEBYTECODE": "1", **(env or {})}
     timeout = spec["timeout"]
+    started_wall, started = time.time(), time.monotonic()
     p = subprocess.Popen(argv, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                          encoding="utf-8", errors="replace", env=full_env,
                          start_new_session=os.name != "nt")
     try:
         out, err = p.communicate(timeout=timeout)
-        return {"exit_code": p.returncode, "stdout": out, "stderr": err}
+        ev.update(exit_code=p.returncode)
     except subprocess.TimeoutExpired:
         kill_tree(p)
         out, _ = p.communicate()
-        return {"exit_code": None, "stdout": out, "stderr": f"timed out after {timeout}s"}
+        err = f"timed out after {timeout}s"
+        ev.update(timed_out=True)
+    ev.update(argv=argv, stdout=out, stderr=err, duration_s=round(time.monotonic() - started, 2))
+    if run_dir:
+        (run_dir / "stdout.txt").write_text(out, encoding="utf-8")
+        (run_dir / "stderr.txt").write_text(err, encoding="utf-8")
+        # Reports in the tree count only if this run wrote them (stale ones from earlier runs don't).
+        found = [f for g in spec.get("junit_globs", []) for f in Path(root).glob(g)
+                 if f.stat().st_mtime >= started_wall - 1]
+        ev["tests"] = evidence.parse(name, out, sorted(run_dir.glob("*.xml")) + found)
+    return ev
 
 
 # Environment passed to check commands: what toolchains need to start, nothing else, so the

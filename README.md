@@ -133,7 +133,7 @@ tracked one is a violation (dependency change).
 |---|---|---|
 | `submit_task` | `task_id`, `objective`, `repository_root` (absolute, repo top level, **clean** tree), `allowed_paths` (fnmatch globs), `acceptance_criteria`; optional `context`, `requirements`, `constraints`, `restricted_paths`, `permitted_commands` (`["pytest"]` default, `[]` none), `continue_task` | `task_id`, `status`, `branch`, `worktree` |
 | `get_task_status` | `task_id` | status + live progress |
-| `get_task_result` | `task_id` | `report`, `changed_files`, `scope_violations`, `metrics`, `test_runs` tails |
+| `get_task_result` | `task_id` | `report`, `changes` (created/modified/deleted), `changed_files`, `scope_violations`, `generated_files`, `metrics`, `test_runs`: per run `command`, `exit_code`, `timed_out`, `duration_s`, `tests` (`passed`/`failed`/`errors`/`skipped`/`total`, first 20 `failures`, `source`: junit, summary or none), `run_dir` (full `stdout.txt`/`stderr.txt` + reports in `.worker/tasks/<id>/runs/<n>/`), output tails |
 | `cancel_task` | `task_id` | `cancelling` (takes effect before the next model call) |
 | `get_workspace_diff` | `task_id`, `offset`, `max_chars` (≤60k) | `diff` page, `total_chars`, `next_offset` |
 

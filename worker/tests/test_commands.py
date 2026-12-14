@@ -1,8 +1,10 @@
 """Multi-language check commands, dependency links and safe cleanup."""
 
 import json
+import os
 import shutil
 import subprocess
+import sys
 
 import pytest
 
@@ -122,3 +124,21 @@ def test_explicit_unrunnable_command_rejected_and_autodetect_filters(tmp_path, n
     m.submit(c)
     m.wait(30)
     assert m.result("N-1")["permitted_commands"] == []  # nothing detectable in this repo
+
+
+def test_tool_written_junit_reports_count_only_when_fresh(tmp_path, tmp_path_factory, monkeypatch):
+    stale = tmp_path / "target" / "surefire-reports" / "TEST-Old.xml"
+    stale.parent.mkdir(parents=True)
+    stale.write_text('<testsuite><testcase name="old"><failure message="stale"/></testcase></testsuite>')
+    os.utime(stale, (1, 1))  # written by an earlier run
+    script = ("import pathlib; p = pathlib.Path('mod/target/surefire-reports'); p.mkdir(parents=True)\n"
+              "(p / 'TEST-New.xml').write_text('<testsuite><testcase classname=\"a.B\" name=\"ok\"/>"
+              "<testcase classname=\"a.B\" name=\"bad\"><failure message=\"boom\"/></testcase></testsuite>')\n")
+    monkeypatch.setitem(policy.COMMANDS, "fake maven", {
+        "argv": [sys.executable, "-c", script], "timeout": 30,
+        "junit_globs": ["**/target/surefire-reports/TEST-*.xml"]})
+    r = run_command(tmp_path, "fake maven", [], [], run_dir=tmp_path_factory.mktemp("runs"))
+    t = r["tests"]
+    assert (t["source"], t["passed"], t["failed"]) == ("junit", 1, 1)
+    assert t["failures"] == [{"name": "a.B.bad", "message": "boom"}]
+    assert r["argv"][0] == sys.executable and r["cwd"] == str(tmp_path)
