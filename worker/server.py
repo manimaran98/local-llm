@@ -67,7 +67,9 @@ def submit_task(
 
     repository_root: absolute path to a git repo top level with a clean working tree.
     allowed_paths: fnmatch globs relative to the repo root (e.g. "src/*"); the only files the worker may edit.
-    permitted_commands: currently only "pytest" (default ["pytest"]; [] for none).
+    permitted_commands: check commands the worker may run. Supported: "pytest", "cargo test",
+      "cargo check", "maven test" (mvnw), "gradle test" (gradlew), "npm test", "npm run lint", "tsc",
+      "php artisan test", "pest". Omit to auto-detect from the repo; [] for none.
     continue_task: id of an earlier finished task to correct. The new task works in that task's
       worktree on top of its changes, and the diff stays cumulative from the original base.
     Never put secrets in any field. Returns immediately; poll get_task_status.

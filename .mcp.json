@@ -5,7 +5,7 @@
       "args": ["D:\\local-llm\\worker\\server.py"],
       "env": {
         "WORKER_MODEL": "qwen3.6:35b-a3b-coding",
-        "WORKER_NUM_CTX": "16384"
+        "WORKER_NUM_CTX": "32768"
       }
     }
   }

@@ -65,6 +65,20 @@ def test_scope_violations(ws):
     assert sorted(scope_violations(ws, ALLOWED, RESTRICTED)) == ["README.md", "secrets/k.txt"]
 
 
+def test_new_cargo_lock_tolerated_but_modified_one_is_not(ws):
+    git = lambda *a: subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", *a],
+                                    cwd=ws, check=True, capture_output=True)
+    git("init", "-q")
+    git("add", "-A")
+    git("commit", "-qm", "base")
+    (ws / "Cargo.lock").write_text("generated")
+    assert scope_violations(ws, ALLOWED, RESTRICTED) == []
+    git("add", "Cargo.lock")
+    git("commit", "-qm", "track lock")
+    (ws / "Cargo.lock").write_text("deps changed")
+    assert scope_violations(ws, ALLOWED, RESTRICTED) == ["Cargo.lock"]
+
+
 def test_command_allowlist(ws):
     with pytest.raises(PolicyError, match="not allowed"):
         run_command(ws, "powershell", [], RESTRICTED)

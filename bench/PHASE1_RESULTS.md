@@ -65,6 +65,22 @@ both) and can be removed. Per the spec, only one model is active.
 - 3 runs per task gives a coarse estimate (one failure = 8 points).
 - T1 grading is keyword-based.
 
+## Other languages (added later, qwen3.6 only)
+
+`bench/lang_bench.py`, two tiny repos with no third-party packages, commands
+auto-detected, hidden tests. Raw data: `bench/runs/lang_results.jsonl`.
+
+| Language | Bugfix | Feature (`format_duration` + round-trip) | Worker's commands |
+|---|---|---|---|
+| Rust | 2/2 (8–33 s) | 2/2 (19–21 s) | `cargo check`, `cargo test` |
+| TypeScript (Node 25 native TS) | 2/2 (11 s) | 2/2 (21–25 s) | `npm test` |
+
+0 invalid tool calls. A first run failed all Rust tasks on a false scope
+violation (cargo created an untracked `Cargo.lock`); fixed in `policy.py`, data
+kept in `lang_results_run1_cargolock_bug.jsonl`. Java and PHP aren't benchmarked:
+Java needs a Maven/Gradle wrapper (downloads on first use), and PHP isn't on PATH
+on this machine.
+
 ## Runner change after this run
 
 `run_bench.py` now rejects a model early when more than half of its planned

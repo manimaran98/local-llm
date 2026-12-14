@@ -21,6 +21,15 @@ guide: README.md. Spec: claude_local_ollama_engineering_workflow.md.
    The worker's summaries can describe a partial test run as success.
 4. Corrections: `submit_task` with `continue_task=<previous id>` and only the fixes.
 5. The worker never commits. Commit/merge only with the developer's approval.
+6. Clean up only with `python -m worker.cleanup <id> [--delete-branch]`. NEVER
+   `git worktree remove` a task worktree: it follows node_modules/vendor
+   junctions and deletes the developer's real folders.
+
+## Languages
+
+Check commands are auto-detected when `permitted_commands` is omitted: pytest,
+cargo test/check, npm test/lint, tsc, mvnw/gradlew, php artisan test/pest.
+Verified: Python, Rust, TypeScript. Untested: Java, PHP (needs `WORKER_PHP`).
 
 ## Developer preferences
 

@@ -8,15 +8,31 @@ Worktrees are never deleted here. Removing one (`git worktree remove`) is a
 developer decision.
 """
 
+import hashlib
 import json
+import os
 import re
+import stat
 import subprocess
 import threading
 import time
 from pathlib import Path
 
 from worker import agent
-from worker.policy import COMMANDS, changed_files, scope_violations
+from worker.policy import COMMANDS, changed_files, detect_commands, executable_for, scope_violations
+
+# Gitignored dependency folders linked (Windows junction) from the main checkout
+# into each worktree so tests can run without reinstalling. DANGER: `git worktree
+# remove` follows junctions and deletes the real folder, so always clean up with
+# TaskManager.cleanup / `python -m worker.cleanup`, which unlinks them first.
+LINK_DIRS = ("node_modules", "vendor")
+
+
+def _is_junction(p: Path) -> bool:
+    try:
+        return os.lstat(p).st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+    except (OSError, AttributeError):
+        return False
 
 STATE_DIR = Path(__file__).resolve().parent.parent / ".worker"
 TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
@@ -83,7 +99,7 @@ class TaskManager:
         for k in ("allowed_paths", "restricted_paths", "acceptance_criteria", "permitted_commands"):
             if k in c and not (isinstance(c[k], list) and all(isinstance(x, str) for x in c[k])):
                 raise TaskError(f"{k} must be a list of strings")
-        bad = set(c.get("permitted_commands", ["pytest"])) - set(COMMANDS)
+        bad = set(c.get("permitted_commands", [])) - set(COMMANDS)
         if bad:
             raise TaskError(f"unsupported permitted_commands: {sorted(bad)}; supported: {sorted(COMMANDS)}")
         repo = Path(c["repository_root"])
@@ -94,7 +110,28 @@ class TaskManager:
             raise TaskError(f"repository_root must be the repository top level: {top}")
         if _git(repo, "status", "--porcelain").strip():
             raise TaskError("working tree is not clean; commit or stash changes first (developer decision)")
+        if "permitted_commands" in c:  # explicit: every command must be runnable
+            missing = [n for n in c["permitted_commands"] if not executable_for(n, repo)]
+            if missing:
+                raise TaskError(f"not runnable here: {missing} (not installed / not on PATH / no wrapper). "
+                                f"For PHP set WORKER_PHP to php.exe. Or omit them.")
+        else:  # auto-detect, keeping only what can actually run
+            c["permitted_commands"] = [n for n in detect_commands(repo) if executable_for(n, repo)]
         return repo.resolve()
+
+    def _link_deps(self, repo: Path, wt: Path) -> list[str]:
+        links = []
+        for name in LINK_DIRS:
+            src, dst = repo / name, wt / name
+            ignored = subprocess.run(["git", "check-ignore", "-q", name], cwd=repo).returncode == 0
+            if src.is_dir() and ignored and not dst.exists():
+                subprocess.run(["cmd", "/c", "mklink", "/J", str(dst), str(src)], check=True, capture_output=True)
+                links.append(name)
+        return links
+
+    def _env(self, repo: Path) -> dict:
+        key = f"{repo.name}-{hashlib.sha1(str(repo).lower().encode()).hexdigest()[:8]}"
+        return {"CARGO_TARGET_DIR": str(self.state_dir / "cargo-target" / key)}  # shared per repo
 
     # ---------- public API (used by the MCP server) ----------
 
@@ -121,16 +158,18 @@ class TaskManager:
             base_branch = _git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip()
             if parent_id:
                 branch, wt, base = parent["branch"], Path(parent["worktree"]), parent["base_commit"]
+                links = parent.get("links", [])
                 note = f"continuing {parent_id} in {wt} (branch {branch})"
             else:
                 branch, wt = f"worker/{tid}", d / "worktree"
                 base = _git(repo, "rev-parse", "HEAD").strip()
                 _git(repo, "worktree", "add", "-b", branch, str(wt), base)
-                note = f"created branch {branch} at {base[:10]} (from {base_branch}); worktree {wt}"
+                links = self._link_deps(repo, wt)
+                note = f"created branch {branch} at {base[:10]} (from {base_branch}); worktree {wt}; links {links}"
             t = {"task_id": tid, "status": "running", "model": self.model, "contract": contract,
                  "repository_root": str(repo), "base_branch": base_branch, "base_commit": base,
-                 "continue_task": parent_id, "branch": branch, "worktree": str(wt),
-                 "created": time.strftime("%Y-%m-%dT%H:%M:%S")}
+                 "continue_task": parent_id, "branch": branch, "worktree": str(wt), "links": links,
+                 "env": self._env(repo), "created": time.strftime("%Y-%m-%dT%H:%M:%S")}
             self._save(t)
             self._log(tid, note)
             cancel = threading.Event()
@@ -143,7 +182,7 @@ class TaskManager:
         tid = t["task_id"]
         try:
             r = agent.run_task(t["contract"], self.model, t["worktree"], time_limit=self.time_limit,
-                               cancel=cancel, client=self.client,
+                               cancel=cancel, client=self.client, env=t.get("env"),
                                progress=lambda m: self._progress.__setitem__(tid, dict(m)))
             (self._dir(tid) / "transcript.json").write_text(
                 json.dumps(r.pop("transcript"), indent=1, default=str), encoding="utf-8")
@@ -172,7 +211,9 @@ class TaskManager:
         keep = ("task_id", "status", "error", "report", "changed_files", "scope_violations",
                 "metrics", "branch", "worktree", "base_commit")
         out = {k: t.get(k) for k in keep}
-        out["test_runs"] = [{"exit_code": r["exit_code"], "stdout_tail": r["stdout"][-3000:],
+        out["permitted_commands"] = t["contract"].get("permitted_commands")
+        out["test_runs"] = [{"command": r.get("command", "pytest"), "exit_code": r["exit_code"],
+                             "stdout_tail": r["stdout"][-3000:],
                              "stderr_tail": r["stderr"][-1000:]} for r in t.get("test_runs", [])]
         return out
 
@@ -194,6 +235,26 @@ class TaskManager:
         page = text[offset:offset + max_chars]
         return {"task_id": task_id, "total_chars": len(text), "offset": offset, "diff": page,
                 "next_offset": offset + len(page) if offset + len(page) < len(text) else None}
+
+    def cleanup(self, task_id, delete_branch=False) -> dict:
+        """Remove a task's worktree safely: unlink dependency junctions FIRST (git would
+        follow them and delete the real folders), then `git worktree remove`."""
+        t = self._load(task_id)
+        if self._running and self._running[0] == task_id and self._running[1].is_alive():
+            raise TaskError("task is running; cancel it first")
+        wt, repo = Path(t["worktree"]), Path(t["repository_root"])
+        unlinked = []
+        for name in LINK_DIRS:  # check every candidate, not only recorded ones
+            p = wt / name
+            if _is_junction(p):
+                os.rmdir(p)  # removes the link only, never the target
+                unlinked.append(name)
+        if wt.is_dir():
+            _git(repo, "worktree", "remove", "--force", str(wt))
+        if delete_branch:
+            _git(repo, "branch", "-D", t["branch"])
+        self._log(task_id, f"cleanup: unlinked {unlinked}, worktree removed, branch deleted={delete_branch}")
+        return {"task_id": task_id, "unlinked": unlinked, "worktree_removed": True, "branch_deleted": delete_branch}
 
     def wait(self, timeout=None):
         """Block until the running task ends (tests, CLI)."""

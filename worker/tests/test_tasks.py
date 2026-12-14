@@ -50,7 +50,7 @@ def repo(tmp_path):
 
 def contract(repo, tid="T-1", **kw):
     c = {"task_id": tid, "objective": "make X 2", "repository_root": str(repo),
-         "allowed_paths": ["src/*"], "acceptance_criteria": ["tests pass"]}
+         "allowed_paths": ["src/*"], "acceptance_criteria": ["tests pass"], "permitted_commands": ["pytest"]}
     c.update(kw)
     return c
 

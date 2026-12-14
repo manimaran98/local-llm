@@ -3,6 +3,7 @@
 One task, one workspace, one model. Talks only to the local Ollama API.
 """
 
+import json
 import os
 import re
 import time
@@ -15,18 +16,24 @@ from worker.policy import PolicyError, resolve_path, run_command
 OLLAMA_URL = "http://127.0.0.1:11434"
 # Phase 1 choice (bench/PHASE1_RESULTS.md); fallback: mimo-v2.6:9b-q4_K_M
 DEFAULT_MODEL = os.environ.get("WORKER_MODEL", "qwen3.6:35b-a3b-coding")
-DEFAULT_NUM_CTX = int(os.environ.get("WORKER_NUM_CTX", "16384"))
+DEFAULT_NUM_CTX = int(os.environ.get("WORKER_NUM_CTX", "32768"))  # 16K overflowed on a real repo
 MAX_TOOL_OUTPUT = 8000
-SKIP_DIRS = {".git", "__pycache__", ".pytest_cache", ".venv"}
+READ_LINES = 200  # read_file page size; keeps each result well under MAX_TOOL_OUTPUT
+SKIP_DIRS = {".git", "__pycache__", ".pytest_cache", ".venv", "venv", "node_modules", "vendor",
+             "storage", "bootstrap", "dist", "build", ".next", ".idea", ".vscode"}
+MAX_SEARCH_FILE = 1_000_000  # bytes; skip big generated files
 
 SYSTEM_PROMPT = """You are an implementation engineer working on one assigned task.
 Rules:
 - Use the provided tools. Read the relevant code before editing.
+- read_file returns at most 200 numbered lines; use start_line to read further. Don't re-read
+  what you already have: take notes in your reasoning and move on to writing.
 - Make the smallest change that meets the acceptance criteria. Reuse existing patterns.
 - Only edit files inside allowed_paths. Never add dependencies or change unrelated files.
-- Run the tests with run_tests before finishing when you changed code or tests. Your last
-  run before finish must be the FULL suite (run_tests with no paths), and your summary must
-  quote that run's result.
+- If run_tests is available, use it before finishing when you changed code or tests. Your last
+  runs before finish must cover the FULL suite (no paths) for each relevant allowed command,
+  and your summary must quote those results. If no command is available, say the change is
+  untested.
 - Do not claim success without test output. Report failures and uncertainty honestly.
 - When done, call finish with a summary and the list of files you changed."""
 
@@ -40,23 +47,28 @@ def _tool(name, description, props, required):
 _S = {"type": "string"}
 TOOLS = [
     _tool("list_files", "List files under a directory (recursive).", {"path": _S}, []),
-    _tool("read_file", "Read a text file.", {"path": _S}, ["path"]),
+    _tool("read_file", "Read a text file, 200 numbered lines at a time. Use start_line (1-based) for later pages. "
+                       "The 'NNNNN| ' prefix on each line is not part of the file.",
+          {"path": _S, "start_line": {"type": "integer"}}, ["path"]),
     _tool("search", "Regex search across files; returns path:line: text.", {"pattern": _S, "path": _S}, ["pattern"]),
     _tool("write_file", "Create or overwrite a file with the full content.", {"path": _S, "content": _S}, ["path", "content"]),
-    _tool("replace_in_file", "Replace one exact occurrence of old with new in a file.",
+    _tool("replace_in_file", "Replace one exact occurrence of old with new in a file. "
+                             "old must be the file's exact text, without read_file's line-number prefixes.",
           {"path": _S, "old": _S, "new": _S}, ["path", "old", "new"]),
-    _tool("run_tests", "Run pytest, optionally on specific test files or directories.",
-          {"paths": {"type": "array", "items": _S}}, []),
+    _tool("run_tests", "Run an allowed check command (tests, type check, lint). "
+                       "paths: optional test files, only for pytest / pest / php artisan test.",
+          {"command": _S, "paths": {"type": "array", "items": _S}}, []),
     _tool("finish", "End the task with a report.",
           {"summary": _S, "files_changed": {"type": "array", "items": _S}}, ["summary"]),
 ]
 
 
 class Workspace:
-    def __init__(self, root, allowed, restricted, permitted_commands=("pytest",)):
+    def __init__(self, root, allowed, restricted, permitted_commands=("pytest",), env=None):
         self.root = Path(root).resolve()
         self.allowed, self.restricted = allowed, restricted
-        self.permitted = set(permitted_commands)
+        self.permitted = list(permitted_commands)
+        self.env = env or {}
         self.test_runs = []  # evidence: every run_tests result
 
     def _p(self, path, write=False):
@@ -68,15 +80,26 @@ class Workspace:
                  if f.is_file() and not SKIP_DIRS & set(f.relative_to(self.root).parts)]
         return "\n".join(files[:300]) or "(empty)"
 
-    def read_file(self, path):
-        return self._p(path).read_text(encoding="utf-8")
+    def read_file(self, path, start_line=1):
+        lines = self._p(path).read_text(encoding="utf-8", errors="replace").splitlines()
+        start = max(int(start_line), 1)
+        end = min(start + READ_LINES - 1, len(lines))
+        body = "\n".join(f"{n:>5}| {lines[n - 1]}" for n in range(start, end + 1))
+        more = (f"\n[lines {start}-{end} of {len(lines)}; call read_file with start_line={end + 1} for more]"
+                if end < len(lines) else f"\n[end of file, {len(lines)} lines]")
+        return body + more
 
     def search(self, pattern, path="."):
         rx, hits = re.compile(pattern), []
-        for f in sorted(self._p(path).rglob("*.py")):
-            if SKIP_DIRS & set(f.relative_to(self.root).parts):
+        base = self._p(path)
+        for f in [base] if base.is_file() else sorted(base.rglob("*")):
+            rel = f.relative_to(self.root)
+            if not f.is_file() or SKIP_DIRS & set(rel.parts) or f.stat().st_size > MAX_SEARCH_FILE:
                 continue
-            for n, line in enumerate(f.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            data = f.read_bytes()
+            if b"\0" in data[:4096]:  # binary
+                continue
+            for n, line in enumerate(data.decode("utf-8", errors="replace").splitlines(), 1):
                 if rx.search(line):
                     hits.append(f"{f.relative_to(self.root).as_posix()}:{n}: {line.strip()}")
         return "\n".join(hits[:50]) or "(no matches)"
@@ -96,12 +119,14 @@ class Workspace:
         p.write_text(text.replace(old, new), encoding="utf-8")
         return f"edited {path}"
 
-    def run_tests(self, paths=None):
-        if "pytest" not in self.permitted:
-            raise PolicyError("command not permitted for this task: pytest")
-        r = run_command(self.root, "pytest", paths or [], self.restricted)
+    def run_tests(self, command=None, paths=None):
+        command = command or (self.permitted[0] if self.permitted else None)
+        if command not in self.permitted:
+            raise PolicyError(f"command not permitted for this task: {command}; allowed: {self.permitted}")
+        r = run_command(self.root, command, paths or [], self.restricted, env=self.env)
+        r["command"] = command
         self.test_runs.append(r)
-        return f"exit_code={r['exit_code']}\n{r['stdout'][-4000:]}\n{r['stderr'][-1000:]}"
+        return f"{command}: exit_code={r['exit_code']}\n{r['stdout'][-4000:]}\n{r['stderr'][-1500:]}"
 
 
 def build_prompt(task: dict) -> str:
@@ -113,13 +138,21 @@ def build_prompt(task: dict) -> str:
 
 
 def run_task(task: dict, model: str = DEFAULT_MODEL, root=None, num_ctx=DEFAULT_NUM_CTX,
-             time_limit=600, max_steps=40, cancel=None, client=None, progress=None) -> dict:
+             time_limit=600, max_steps=40, cancel=None, client=None, progress=None, env=None) -> dict:
     """Run one task. `cancel` is a threading.Event checked between model calls;
     `client` overrides the Ollama client (tests); `progress` gets the metrics dict
-    after every step."""
+    after every step; `env` is extra environment for check commands."""
     permitted = task.get("permitted_commands", ["pytest"])
-    ws = Workspace(root, task["allowed_paths"], task.get("restricted_paths", []), permitted)
-    tools = [t for t in TOOLS if t["function"]["name"] != "run_tests" or "pytest" in permitted]
+    ws = Workspace(root, task["allowed_paths"], task.get("restricted_paths", []), permitted, env)
+    tools = []
+    for t in TOOLS:
+        if t["function"]["name"] == "run_tests":
+            if not permitted:
+                continue
+            t = json.loads(json.dumps(t))
+            t["function"]["parameters"]["properties"]["command"]["enum"] = permitted
+            t["function"]["description"] += f" Allowed for this task: {permitted}."
+        tools.append(t)
     client = client or ollama.Client(host=OLLAMA_URL, timeout=time_limit)
     messages = [{"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": build_prompt(task)}]

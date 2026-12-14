@@ -35,8 +35,9 @@ The worker never commits.
 | Path | What |
 |---|---|
 | `worker/` | `server.py` (MCP), `tasks.py` (task manager), `agent.py` (model loop), `policy.py` (safety) |
-| `worker/tests/` | 32 unit tests (fake model client) |
-| `bench/` | Phase 1 benchmark: sample repo, tasks, graders, runner, results |
+| `worker/tests/` | 46 unit tests (fake model client, real cargo/npm runs) |
+| `worker/cleanup.py` | Safe task cleanup (unlinks dependency junctions first) |
+| `bench/` | Phase 1 benchmark (Python) + `lang_bench.py` (Rust, TypeScript) and results |
 | `e2e/` | Phase 4: throwaway `notes` repo, contracts, lead client, hidden checks |
 | `.worker/tasks/<id>/` | Per task: `task.json`, `log.txt`, `transcript.json`, `worktree/` (git-ignored) |
 | `.mcp.json` | Registers `local-worker` with Claude Code (project scope) |
@@ -67,7 +68,7 @@ Optional fallback model (fully on GPU, 92% in the benchmark):
 ollama pull mimo-v2.6:9b-q4_K_M
 ```
 
-Check that everything works (expect `36 passed`):
+Check that everything works (expect `50 passed`):
 
 ```bash
 .venv\Scripts\python.exe -m pytest -q -p no:cacheprovider worker\tests bench\test_graders.py
@@ -92,15 +93,38 @@ server and saves the result and diff to `e2e/runs/`.
 | Setting | Where | Default |
 |---|---|---|
 | Model | env `WORKER_MODEL` (in `.mcp.json`) | `qwen3.6:35b-a3b-coding` |
-| Context length | env `WORKER_NUM_CTX` | `16384`. Higher pushes more of qwen3.6 onto the CPU; measure first |
+| Context length | env `WORKER_NUM_CTX` | `32768` (16K overflowed on a real PHP repo; 32K measured at the same speed) |
 | Task time limit | `TaskManager(time_limit=)` | 600 s |
 | Max model steps | `agent.run_task(max_steps=)` | 40 |
-| Command allowlist | `policy.COMMANDS` | `pytest` only |
+| Command allowlist | `policy.COMMANDS` | see *Languages and check commands* |
+| PHP executable | env `WORKER_PHP` (e.g. Herd/Laragon `php.exe`) | `php` on PATH |
 | Always-restricted paths | `policy.ALWAYS_RESTRICTED` | `.git`, `.env*`, `*.pem`, `*.key` |
 | Ollama URL | `agent.OLLAMA_URL` | `http://127.0.0.1:11434` |
 
 To switch to the fallback model, set `WORKER_MODEL` to `mimo-v2.6:9b-q4_K_M` in
 `.mcp.json` and restart Claude Code.
+
+## Languages and check commands
+
+If a contract leaves out `permitted_commands`, they're auto-detected from the
+repo, keeping only commands that can run on this machine.
+
+| Command | Detected by | Runs | Tested here |
+|---|---|---|---|
+| `pytest` | pytest.ini / pyproject.toml / setup.cfg / conftest.py | venv Python | ✅ benchmark 12/12 |
+| `cargo check`, `cargo test` | Cargo.toml | cargo (shared `CARGO_TARGET_DIR` per repo under `.worker/cargo-target/`) | ✅ 4/4 |
+| `npm test`, `npm run lint` | package.json scripts | npm (`CI=1`, so no watch mode) | ✅ 4/4 (TypeScript) |
+| `tsc` | tsconfig.json | `npx --no-install tsc --noEmit` | ⚠ not yet |
+| `maven test` / `gradle test` | mvnw.cmd / gradlew.bat in repo | the project's wrapper | ⚠ not yet (needs a real project) |
+| `php artisan test` / `pest` | artisan / vendor/bin/pest | `WORKER_PHP` | ⚠ not yet; `php` isn't on PATH here |
+
+Gitignored `node_modules` and `vendor` in the repo root are **linked**
+(junctions) into each task worktree so tests run without reinstalling. The
+worker can't read or write through them, but tests can. Monorepos with nested
+`node_modules` aren't linked yet.
+
+A newly created `Cargo.lock` is tolerated by the scope check; a modified,
+tracked one is a violation (dependency change).
 
 ## MCP tools
 
@@ -120,7 +144,9 @@ Statuses: `running`, `finished`, `rejected_out_of_scope`, `cancelled`,
 - **Reads:** anything inside the task worktree except restricted paths.
 - **Writes:** only `allowed_paths`; enforced per call **and** by a `git status`
   check after the task.
-- **Commands:** `pytest` only, run with this venv's Python, 120 s timeout.
+- **Commands:** only the allowlisted check commands, no arguments except test
+  file paths for pytest/pest/artisan; 120–600 s timeouts. `npm test`, the
+  Maven/Gradle wrappers and test files run project-defined code.
 - **Execution trust level 1:** tests the worker writes run with your Windows
   user permissions. Don't point it at repos containing secrets.
 - **Network:** the worker talks only to Ollama on `127.0.0.1`.
@@ -134,8 +160,9 @@ Before delegating:
 - [ ] Task is big enough to be worth it: test writing and multi-file features,
       yes; small edits and refactors, Claude does them directly
       (see [Phase 4 cost check](PHASE4_REPORT.md)).
-- [ ] The repo's tests run with this venv's Python (install the repo's packages
-      into `.venv` if needed).
+- [ ] The repo's dependencies are installed in **your** checkout
+      (`node_modules`, `vendor`, cargo/maven caches). Python repos: their
+      packages must be in `D:\local-llm\.venv`.
 
 After each task:
 - [ ] `get_task_result`: status `finished`, `scope_violations` empty.
@@ -144,19 +171,18 @@ After each task:
 - [ ] Accept (merge `worker/<id>` after committing in the worktree), correct
       (`continue_task`), or discard.
 
-Weekly cleanup (developer action, removes work permanently):
+Cleanup (developer action, removes the task's work permanently):
+
+> ⚠️ **Never use `git worktree remove` on a task worktree.** Worktrees may contain
+> junctions to your real `node_modules` / `vendor`, and git follows them and
+> **deletes the real folders** (verified on this machine). Use the cleanup
+> script, which unlinks them first:
 
 ```bash
-git -C <repo> worktree list
+D:\local-llm\.venv\Scripts\python.exe -m worker.cleanup <task_id> --delete-branch
 ```
 
-```bash
-git -C <repo> worktree remove D:\local-llm\.worker\tasks\<id>\worktree
-```
-
-```bash
-git -C <repo> branch -D worker/<id>
-```
+Leave out `--delete-branch` to keep the `worker/<id>` branch.
 
 ## Troubleshooting
 
@@ -169,7 +195,9 @@ git -C <repo> branch -D worker/<id>
 | Status `no_tool_calls` | The model stopped calling tools (seen once with mimo). Resubmit, or check `transcript.json` |
 | Status `error` with connection text | Ollama isn't running: start it, then `ollama list` |
 | Very slow (< 20 tok/s) | Another model is loaded too: `ollama ps`, then `ollama stop <name>`. Or `WORKER_NUM_CTX` too high |
-| Tests fail with `ModuleNotFoundError` in the worker but not for you | The repo's packages aren't installed in `.venv` |
+| Tests fail with `ModuleNotFoundError` in the worker but not for you | Python: the repo's packages aren't installed in `.venv`. Node/PHP: `node_modules`/`vendor` missing in your checkout, or not gitignored, so not linked |
+| `not runnable here: [...]` on submit | The tool isn't installed/on PATH, or the repo has no `mvnw.cmd`/`gradlew.bat`. PHP: set `WORKER_PHP` |
+| Status `step_limit` with many repeated `read_file` calls | Usually context overflow; see `transcript.json`. Split the task or put key code in `context` |
 | `rejected_out_of_scope` | Something (often a test run) wrote outside `allowed_paths`; see `scope_violations` |
 
 Logs: `.worker/tasks/<id>/log.txt` (events), `transcript.json` (full model
@@ -178,8 +206,8 @@ conversation), `task.json` (state and evidence).
 ## Known limitations
 
 - Cancel isn't instant; a model call already in progress finishes first.
-- Only `pytest` is supported, and it runs with this venv's interpreter.
-- qwen3.6 fills the 16 GB GPU and runs about 40% on the CPU (still ~104 tok/s).
+- Java and PHP commands are untested; Java needs the project's wrapper, PHP needs `WORKER_PHP`.
+- qwen3.6 fills the 16 GB GPU and runs about 40% on the CPU (~103 tok/s at the 32K default context).
 - The worker sometimes summarises a partial test run as success; its prompt now
   requires the full suite, but always verify.
 - Benchmarks and E2E tests used small Python repos; expect lower success rates
@@ -191,5 +219,5 @@ conversation), `task.json` (state and evidence).
   delete `.mcp.json`.
 - **Disable at user scope** (if added): `claude mcp remove local-worker -s user`.
 - **Stop all model use:** quit Ollama from the tray, or run `ollama stop qwen3.6:35b-a3b-coding`.
-- **Remove access to a repo:** remove its worktrees and `worker/*` branches
-  (cleanup commands above).
+- **Remove access to a repo:** remove its task worktrees and `worker/*` branches
+  with `python -m worker.cleanup` (never plain `git worktree remove`).
