@@ -12,7 +12,7 @@ import sys
 import time
 from pathlib import Path
 
-from worker import evidence
+from worker import container, evidence
 
 # Always off-limits, whatever the task contract says. Each name is listed bare (repo root)
 # and as "*/name" (any depth; fnmatch's * crosses "/").
@@ -122,22 +122,36 @@ PHP = os.environ.get("WORKER_PHP", "php")  # e.g. a Herd/Laragon php.exe path
 # worktree). junit_globs: where the tool itself writes reports, relative to the root.
 COMMANDS = {
     "pytest": {"argv": [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"], "paths": True,
-               "timeout": 120, "junit": ["--junitxml={report}/junit.xml"]},
-    "cargo test": {"argv": ["cargo", "test", "--quiet"], "timeout": 600},
-    "cargo check": {"argv": ["cargo", "check", "--quiet", "--all-targets"], "timeout": 600},
+               "timeout": 120, "junit": ["--junitxml={report}/junit.xml"],
+               "docker": ["python", "-m", "pytest", "-q", "-p", "no:cacheprovider"]},
+    "cargo test": {"argv": ["cargo", "test", "--quiet"], "timeout": 600,
+                   "docker": ["cargo", "test", "--quiet", "--offline"]},
+    "cargo check": {"argv": ["cargo", "check", "--quiet", "--all-targets"], "timeout": 600,
+                    "docker": ["cargo", "check", "--quiet", "--all-targets", "--offline"]},
     "maven test": {"argv": ["{root}/mvnw.cmd", "-q", "-B", "test"], "timeout": 600,
-                   "junit_globs": ["**/target/surefire-reports/TEST-*.xml"]},
+                   "junit_globs": ["**/target/surefire-reports/TEST-*.xml"],
+                   "docker": ["sh", "./mvnw", "-q", "-B", "-o", "test"]},
     # --rerun: an up-to-date test task would "pass" in ~1 s without running anything (seen in M3).
     "gradle test": {"argv": ["{root}/gradlew.bat", "test", "--rerun", "-q", "--console=plain"], "timeout": 600,
-                    "junit_globs": ["**/build/test-results/**/TEST-*.xml"]},
-    "npm test": {"argv": ["npm.cmd", "test", "--silent"], "timeout": 300},
-    "npm run lint": {"argv": ["npm.cmd", "run", "lint", "--silent"], "timeout": 300},
-    "tsc": {"argv": ["npx.cmd", "--no-install", "tsc", "--noEmit"], "timeout": 300},
+                    "junit_globs": ["**/build/test-results/**/TEST-*.xml"],
+                    "docker": ["sh", "./gradlew", "test", "--rerun", "-q", "--console=plain", "--offline"]},
+    "npm test": {"argv": ["npm.cmd", "test", "--silent"], "timeout": 300,
+                 "docker": ["npm", "test", "--silent"]},
+    "npm run lint": {"argv": ["npm.cmd", "run", "lint", "--silent"], "timeout": 300,
+                     "docker": ["npm", "run", "lint", "--silent"]},
+    "tsc": {"argv": ["npx.cmd", "--no-install", "tsc", "--noEmit"], "timeout": 300,
+            "docker": ["npx", "--no-install", "tsc", "--noEmit"]},
     "php artisan test": {"argv": [PHP, "artisan", "test"], "paths": True, "timeout": 300,
-                         "junit": ["--log-junit", "{report}/junit.xml"]},
+                         "junit": ["--log-junit", "{report}/junit.xml"], "docker": ["php", "artisan", "test"]},
     "pest": {"argv": [PHP, "vendor/bin/pest"], "paths": True, "timeout": 300,
-             "junit": ["--log-junit", "{report}/junit.xml"]},
+             "junit": ["--log-junit", "{report}/junit.xml"], "docker": ["php", "vendor/bin/pest"]},
 }
+
+
+def runnable_in_docker(name: str, root) -> bool:
+    """A command can run in the docker runner: it has a container argv and any wrapper it calls exists."""
+    inner = COMMANDS[name].get("docker")
+    return bool(inner) and all((Path(root) / a[2:]).is_file() for a in inner if a.startswith("./"))
 
 
 def executable_for(name: str, root) -> str | None:
@@ -147,10 +161,11 @@ def executable_for(name: str, root) -> str | None:
 
 
 def run_command(root, name: str, paths: list[str], restricted: list[str], env: dict | None = None,
-                run_dir=None, cancel=None) -> dict:
+                run_dir=None, cancel=None, runner: dict | None = None) -> dict:
     """Run an allowlisted command and return its evidence. With `run_dir`, full stdout/stderr
     and JUnit reports are kept there (outside the worktree) and test counts are parsed.
-    Setting `cancel` (threading.Event) kills the command's process tree within ~0.5 s."""
+    Setting `cancel` (threading.Event) kills the command's process tree within ~0.5 s.
+    `runner` {"runner": "docker", "image", "task", ...} runs it in a container (worker/container.py)."""
     if name not in COMMANDS:
         raise PolicyError(f"command not allowed: {name}")
     spec = COMMANDS[name]
@@ -158,18 +173,31 @@ def run_command(root, name: str, paths: list[str], restricted: list[str], env: d
         raise PolicyError(f"{name} does not take paths; run it without arguments")
     ev = {"command": name, "cwd": str(root), "argv": None, "exit_code": None, "timed_out": False, "cancelled": False,
           "duration_s": 0.0, "stdout": "", "stderr": "", "tests": {"source": "none"},
-          "run_dir": str(run_dir) if run_dir else None}
-    exe = executable_for(name, root)
-    if not exe:
+          "run_dir": str(run_dir) if run_dir else None, "runner": "host"}
+    docker = (runner or {}).get("runner") == "docker"
+    if docker and not runnable_in_docker(name, root):
+        ev["stderr"] = f"{name} cannot run in the docker runner (no container command, or its wrapper is missing)"
+        return ev
+    exe = None if docker else executable_for(name, root)
+    if not docker and not exe:
         ev["stderr"] = f"{spec['argv'][0]} not found (not installed, not on PATH, or no wrapper in the repo)"
         return ev
-    args = [str(resolve_path(root, p, [], restricted)) for p in paths]
+    real = [resolve_path(root, p, [], restricted) for p in paths]
     report = []
     if run_dir:
         run_dir = Path(run_dir)
         run_dir.mkdir(parents=True, exist_ok=True)
-        report = [a.replace("{report}", str(run_dir)) for a in spec.get("junit", [])]
-    argv = [exe] + [a.replace("{root}", str(root)) for a in spec["argv"][1:]] + report + args
+        where = container.REPORT if docker else str(run_dir)
+        report = [a.replace("{report}", where) for a in spec.get("junit", [])]
+    name_in_docker = None
+    if docker:  # paths as the container sees them: the worktree is mounted at /work
+        args = [f"{container.WORK}/{q.relative_to(Path(root).resolve()).as_posix()}" for q in real]
+        name_in_docker = container.container_name(runner["task"], int.from_bytes(os.urandom(3), "big"))
+        argv = container.argv(runner, root, spec["docker"] + report + args, name_in_docker, runner["task"], run_dir)
+        ev.update(runner="docker", image=runner["image"], container=name_in_docker)
+    else:
+        args = [str(q) for q in real]
+        argv = [exe] + [a.replace("{root}", str(root)) for a in spec["argv"][1:]] + report + args
     # CI=1 stops jest/vitest watch mode; no bytecode keeps __pycache__ out of the worktree.
     full_env = {**check_env(), "CI": "1", "PYTHONDONTWRITEBYTECODE": "1", **(env or {})}
     timeout = spec["timeout"]
@@ -192,6 +220,8 @@ def run_command(root, name: str, paths: list[str], restricted: list[str], env: d
             else:
                 continue
             kill_tree(p)
+            if name_in_docker:  # killing the docker client leaves the container running
+                container.kill(name_in_docker)
             out, _ = p.communicate()
             break
     ev.update(argv=argv, stdout=out, stderr=err, duration_s=round(time.monotonic() - started, 2))

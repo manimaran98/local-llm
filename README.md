@@ -162,6 +162,39 @@ is never read. Contract field (all optional):
 - `verified` means the suite passed, not that the change is right. Review the
   diff and the evidence.
 
+## Docker runner (optional, per task)
+
+`"environment": {"runner": "docker", "image": "eclipse-temurin:21-jdk", "cpus": 2, "memory": "4g"}`
+runs every check command (the model's and verification's) in a throwaway
+container on the task worktree instead of on the host:
+
+- `docker run --rm`, `--network none`, read-only root filesystem (1 GB
+  writable `/tmp`), `--cap-drop ALL`, `no-new-privileges`, user `1000:1000`,
+  CPU / memory / 2048-process limits, labelled with the task and state dir.
+- Exactly three mounts, checked by a guard: the worktree (`/work`), the run's
+  report folder (`/lw-report`), the shared cache volume `lw-cache` (`/cache`,
+  `HOME`). Never the Docker socket or your checkout; no dependency junctions.
+- Offline flags (`mvnw -o`, `gradlew --offline`, `cargo --offline`).
+- Cancel and timeout `docker kill` the container. When no task is running,
+  startup removes that state dir's leftover containers.
+
+**The worker never downloads.** You pull the image and fill the cache once per
+project, with network on:
+
+```powershell
+docker pull eclipse-temurin:21-jdk
+.venv\Scripts\python.exe -m worker.container prepare D:\path\to\repo eclipse-temurin:21-jdk "maven test"
+```
+
+`prepare` runs that check once in the same container setup but with network,
+so the wrapper, plugins and dependencies land in `lw-cache`. It runs the
+project's tests and writes build output into that repo, like a normal build.
+
+Limits: no disk quota (Docker Desktop can't enforce one per container); scripts
+like `mvnw`/`gradlew` must have LF line endings (Spring Initializr's
+`.gitattributes` does this). Docker Desktop's engine runs as root in its VM, so
+the container boundary, not rootless Docker, is the isolation here.
+
 ## Permissions and trust
 
 - **Reads:** anything inside the task worktree except restricted paths; `search` and

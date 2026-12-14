@@ -18,9 +18,9 @@ import threading
 import time
 from pathlib import Path
 
-from worker import agent, verify
+from worker import agent, container, verify
 from worker.policy import (COMMANDS, atomic_write, change_kinds, changed_files, detect_commands, executable_for,
-                           generated_files, scope_violations, untracked_files)
+                           generated_files, runnable_in_docker, scope_violations, untracked_files)
 
 # Gitignored dependency folders linked (Windows junction) from the main checkout
 # into each worktree so tests can run without reinstalling. DANGER: `git worktree
@@ -114,6 +114,7 @@ class TaskManager:
                 _unlock(held)
 
     def _recover(self):
+        container.sweep(self._state_key())  # we hold this state dir's lock: its containers are leftovers
         for f in self.tasks_dir.glob("*/task.json"):
             try:
                 t = json.loads(f.read_text(encoding="utf-8"))
@@ -176,13 +177,16 @@ class TaskManager:
             raise TaskError(f"repository_root must be the repository top level: {top}")
         if _git(repo, "status", "--porcelain").strip():
             raise TaskError("working tree is not clean; commit or stash changes first (developer decision)")
+        docker = self._validate_environment(c)
+        runnable = (lambda n: runnable_in_docker(n, repo)) if docker else (lambda n: executable_for(n, repo))
         if "permitted_commands" in c:  # explicit: every command must be runnable
-            missing = [n for n in c["permitted_commands"] if not executable_for(n, repo)]
+            missing = [n for n in c["permitted_commands"] if not runnable(n)]
             if missing:
-                raise TaskError(f"not runnable here: {missing} (not installed / not on PATH / no wrapper). "
-                                f"For PHP set WORKER_PHP to php.exe. Or omit them.")
+                why = ("no container command, or its wrapper is missing" if docker else
+                       "not installed / not on PATH / no wrapper; for PHP set WORKER_PHP to php.exe")
+                raise TaskError(f"not runnable here: {missing} ({why}). Or omit them.")
         else:  # auto-detect, keeping only what can actually run
-            c["permitted_commands"] = [n for n in detect_commands(repo) if executable_for(n, repo)]
+            c["permitted_commands"] = [n for n in detect_commands(repo) if runnable(n)]
         v = c.get("verification")
         if v is not None:
             if not isinstance(v, dict) or set(v) - verify.KEYS:
@@ -198,6 +202,33 @@ class TaskManager:
             if not isinstance(m, int) or isinstance(m, bool) or m < 0:
                 raise TaskError("verification.min_tests must be an integer >= 0")
         return repo.resolve()
+
+    @staticmethod
+    def _validate_environment(c) -> bool:
+        """Check the optional `environment` (runner) field; True for the docker runner."""
+        e = c.get("environment")
+        if e is None:
+            return False
+        if not isinstance(e, dict) or set(e) - container.KEYS or e.get("runner", "host") not in ("host", "docker"):
+            raise TaskError('environment must be {"runner": "host"} or {"runner": "docker", "image": ...} '
+                            f"with keys from {sorted(container.KEYS)}")
+        if e.get("runner", "host") == "host":
+            return False
+        if not isinstance(e.get("image"), str) or not e["image"]:
+            raise TaskError("environment.image is required for the docker runner")
+        if not container.available():
+            raise TaskError("docker runner requested but the docker CLI is not on PATH")
+        if not container.image_present(e["image"]):
+            raise TaskError(f"image {e['image']} is not present locally; the worker never downloads. "
+                            f"Pull it yourself: docker pull {e['image']}")
+        return True
+
+    def _state_key(self) -> str:
+        return hashlib.sha1(str(self.state_dir.resolve()).lower().encode()).hexdigest()[:12]
+
+    def _runner(self, contract, tid):
+        e = contract.get("environment") or {}
+        return {**e, "task": tid, "state": self._state_key()} if e.get("runner") == "docker" else None
 
     def _link_deps(self, repo: Path, wt: Path) -> list[str]:
         links = []
@@ -256,12 +287,16 @@ class TaskManager:
             branch, wt = f"worker/{tid}", d / "worktree"
             base = _git(repo, "rev-parse", "HEAD").strip()
             _git(repo, "worktree", "add", "-b", branch, str(wt), base)
-            links = self._link_deps(repo, wt)
+            # Containers never see the developer's folders, so no dependency junctions for docker.
+            links = [] if self._runner(contract, tid) else self._link_deps(repo, wt)
             note = f"created branch {branch} at {base[:10]} (from {base_branch}); worktree {wt}; links {links}"
         t = {"task_id": tid, "status": "running", "model": self.model, "contract": contract,
              "repository_root": str(repo), "base_branch": base_branch, "base_commit": base,
              "continue_task": parent_id, "branch": branch, "worktree": str(wt), "links": links,
-             "env": self._env(repo), "created": time.strftime("%Y-%m-%dT%H:%M:%S")}
+             "env": self._env(repo), "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+             "runner": self._runner(contract, tid)}
+        if t["runner"]:
+            container.ensure_cache(t["runner"]["image"])
         self._save(t)
         self._log(tid, note)
         cancel = threading.Event()
@@ -282,7 +317,7 @@ class TaskManager:
         try:
             r = agent.run_task(t["contract"], self.model, t["worktree"], time_limit=self.time_limit,
                                cancel=cancel, client=self.client, env=t.get("env"),
-                               runs_dir=self._dir(tid) / "runs",
+                               runs_dir=self._dir(tid) / "runs", runner=t.get("runner"),
                                progress=lambda m: self._progress.__setitem__(tid, dict(m)))
             (self._dir(tid) / "transcript.json").write_text(
                 json.dumps(r.pop("transcript"), indent=1, default=str), encoding="utf-8")
@@ -292,7 +327,8 @@ class TaskManager:
             status = "rejected_out_of_scope" if violations else r["status"]
             if status == "finished":  # only the worker's own runs can verify; the model's claims can't
                 self._progress[tid] = {"phase": "verifying"}
-                v = verify.verify(wt, c, self._dir(tid) / "runs", env=t.get("env"), cancel=cancel)
+                v = verify.verify(wt, c, self._dir(tid) / "runs", env=t.get("env"), cancel=cancel,
+                                  runner=t.get("runner"))
                 v["runs"] = _compact(v["runs"])
             else:
                 v = {"state": "not_run", "policy": verify.policy(c), "failed_requirements": [],

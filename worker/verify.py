@@ -21,7 +21,7 @@ def policy(contract: dict) -> dict:
             "optional": v.get("optional", []), "min_tests": v.get("min_tests", 1)}
 
 
-def verify(root, contract: dict, runs_dir, env: dict | None = None, cancel=None) -> dict:
+def verify(root, contract: dict, runs_dir, env: dict | None = None, cancel=None, runner=None) -> dict:
     pol = policy(contract)
     out = {"state": "not_run", "policy": pol, "failed_requirements": [], "warnings": [], "runs": []}
     if not pol["required"]:
@@ -33,7 +33,7 @@ def verify(root, contract: dict, runs_dir, env: dict | None = None, cancel=None)
             if cancel is not None and cancel.is_set():
                 out["warnings"].append("cancelled during verification")
                 return out  # state stays not_run: an interrupted check proves nothing
-            r = run_command(root, name, [], restricted, env=env, cancel=cancel,
+            r = run_command(root, name, [], restricted, env=env, cancel=cancel, runner=runner,
                             run_dir=Path(runs_dir) / f"verify-{len(out['runs']) + 1}")
             r["requirement"] = kind
             out["runs"].append(r)

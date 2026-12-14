@@ -64,6 +64,7 @@ def submit_task(
     permitted_commands: list[str] | None = None,
     continue_task: str | None = None,
     verification: dict | None = None,
+    environment: dict | None = None,
 ) -> dict:
     """Start a bounded implementation task on a new branch `worker/<task_id>` in its own git worktree.
 
@@ -78,6 +79,10 @@ def submit_task(
       After the model finishes, the worker itself re-runs every required check (full suite) on the
       final tree; only that makes verification.state "verified". Default: all permitted commands
       required, min_tests 1. {"required": []} skips it (state "not_run").
+    environment: where check commands run. Default host. {"runner": "docker", "image": "eclipse-temurin:21-jdk",
+      "cpus": 2, "memory": "4g"}: each check runs in a throwaway container on the worktree with no network,
+      read-only root, no capabilities, non-root user. The image must already be pulled, and dependencies
+      must be in the lw-cache volume (python -m worker.container prepare ...): the worker never downloads.
     Never put secrets in any field. Returns immediately; poll get_task_status.
     """
     contract = {"task_id": task_id, "objective": objective, "repository_root": repository_root,
@@ -90,6 +95,8 @@ def submit_task(
         contract["continue_task"] = continue_task
     if verification is not None:
         contract["verification"] = verification
+    if environment is not None:
+        contract["environment"] = environment
     return _m().submit(contract)
 
 

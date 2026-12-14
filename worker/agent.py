@@ -66,8 +66,9 @@ TOOLS = [
 
 class Workspace:
     def __init__(self, root, allowed, restricted, permitted_commands=("pytest",), env=None, runs_dir=None,
-                 cancel=None):
+                 cancel=None, runner=None):
         self.cancel = cancel  # threading.Event: stops a check command in progress
+        self.runner = runner  # None (host) or the docker runner config
         self.root = Path(root).resolve()
         self.allowed, self.restricted = allowed, restricted
         self.permitted = list(permitted_commands)
@@ -137,7 +138,7 @@ class Workspace:
             raise PolicyError(f"command not permitted for this task: {command}; allowed: {self.permitted}")
         run_dir = self.runs_dir / str(len(self.test_runs) + 1) if self.runs_dir else None
         r = run_command(self.root, command, paths or [], self.restricted, env=self.env, run_dir=run_dir,
-                        cancel=self.cancel)
+                        cancel=self.cancel, runner=self.runner)
         self.test_runs.append(r)
         t = r["tests"]
         counts = (f"tests: {t['passed']} passed, {t['failed']} failed, {t['errors']} errors, "
@@ -178,13 +179,14 @@ def build_prompt(task: dict) -> str:
 
 def run_task(task: dict, model: str = DEFAULT_MODEL, root=None, num_ctx=DEFAULT_NUM_CTX,
              time_limit=600, max_steps=40, cancel=None, client=None, progress=None, env=None,
-             runs_dir=None) -> dict:
+             runs_dir=None, runner=None) -> dict:
     """Run one task. `cancel` is a threading.Event that stops a model reply or check command in progress;
     `client` overrides the Ollama client (tests); `progress` gets the metrics dict
     after every step; `env` is extra environment for check commands; `runs_dir` keeps
     each check run's full output and reports."""
     permitted = task.get("permitted_commands", ["pytest"])
-    ws = Workspace(root, task["allowed_paths"], task.get("restricted_paths", []), permitted, env, runs_dir, cancel)
+    ws = Workspace(root, task["allowed_paths"], task.get("restricted_paths", []), permitted, env, runs_dir, cancel,
+                   runner)
     tools = []
     for t in TOOLS:
         if t["function"]["name"] == "run_tests":
